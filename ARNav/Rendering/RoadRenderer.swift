@@ -63,8 +63,11 @@ struct RoadScene {
         guard state.laneCue > 0.01 else { return }
         laneSide = state.laneSide
         laneCue = state.laneCue
-        let aside = Double(state.laneSide) * state.laneWidth
-        lane = state.points(range: 60).filter { $0.ahead > 5 && $0.ahead < 60 }.map { p in
+        // While the band swings over, the lane it goes to stays where it is.
+        let aside = state.laneAside ?? Double(state.laneSide) * state.laneWidth
+        var own = state
+        if let way = state.laneWay { own.line = way }
+        lane = own.points(range: 60).filter { $0.ahead > 5 && $0.ahead < 60 }.map { p in
             var p = p
             p.x += p.nx * aside
             p.y += p.ny * aside

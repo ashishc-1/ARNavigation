@@ -20,13 +20,14 @@ final class JunctionData {
     nonisolated private static let pauses = [0.0, 4, 15, 45, 120]
     /// OpenStreetMap, © OpenStreetMap contributors, under the Open Database Licence. These public servers are for light use.
     private static let maps = ["https://overpass-api.de/api/interpreter", "https://overpass.kumi.systems/api/interpreter"]
-    nonisolated private static let half = 90.0, pixels = 600
+    /// Wide enough to find the car on it well before the turn.
+    nonisolated private static let half = 150.0, pixels = 1000
     private let queue = DispatchQueue(label: "arnav.pictures", qos: .userInitiated)
     /// The service can take half a minute for one picture.
     private let session: URLSession = {
         let c = URLSessionConfiguration.ephemeral
         c.timeoutIntervalForRequest = 60
-        c.httpMaximumConnectionsPerHost = 2
+        c.httpMaximumConnectionsPerHost = 4
         return URLSession(configuration: c)
     }()
     private var tasks: [Task<Void, Never>] = []
@@ -37,7 +38,7 @@ final class JunctionData {
         stop()
         guard Self.isOn, !corners.isEmpty else { return }
         let session = session
-        tasks = corners.compactMap { corner in
+        waiting = corners.map { corner in (corner.at, {
             guard let query = Self.query(corner.exitPoint) else { return nil }
             return Task {
                 let asks = Self.pictures.map { URLRequest(url: URL(string: $0 + "?" + query)!) }
@@ -45,19 +46,12 @@ final class JunctionData {
                 let made = await Task.detached(priority: .utility) { Self.image(data).flatMap { RoadPicture($0, half: Self.half, corner: corner) } }.value
                 if let made, !Task.isCancelled { picture(made) }
             }
-        }
+        }) }
         tasks.append(Task {
             var all: LaneMap?
             for i in stride(from: 0, to: corners.count, by: 8) {
                 let question = Self.question(corners[i..<min(i + 8, corners.count)], path)
-                let asks = Self.maps.map { host in
-                    var ask = URLRequest(url: URL(string: host)!)
-                    ask.httpMethod = "POST"
-                    ask.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
-                    ask.httpBody = Data(("data=" + (question.addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? "")).utf8)
-                    return ask
-                }
-                guard let data = await Self.kept(asks, name: question, on: session, for: 30, check: { LaneMap(json: $0) != nil }),
+                guard let data = await Self.kept(Self.asks(question), name: question, on: session, for: 30, check: { LaneMap(json: $0) != nil }),
                       let more = await Task.detached(priority: .utility, operation: { LaneMap(json: data) }).value, !Task.isCancelled else { continue }
                 let map = all.map { $0.joined(more) } ?? more
                 all = map
@@ -66,7 +60,57 @@ final class JunctionData {
         })
     }
 
-    func stop() { tasks.forEach { $0.cancel() }; tasks = [] }
+    // MARK: The road in between
+
+    /// Metres of road read at a time, and how far ahead of the car.
+    nonisolated private static let stretch = 480, reach = 2500.0
+    /// Pictures of turns take some memory, so each is made only when its turn is not far any more.
+    private var waiting: [(at: Double, start: () -> Task<Void, Never>?)] = []
+    nonisolated private static let near = 1500.0
+    private var road: (path: RoutePath, next: Int, done: @MainActor (LaneBook) -> Void)?
+
+    /// Reads the lanes along the whole route from photos, stretch by stretch as the car comes near. `done` gets each of them.
+    func read(_ path: RoutePath, done: @escaping @MainActor (LaneBook) -> Void) {
+        road = Self.isOn ? (path, 0, done) : nil
+        follow(0)
+    }
+
+    /// Loads what has come into reach.
+    func follow(_ along: Double) {
+        while let w = waiting.first, w.at < along + Self.near { waiting.removeFirst(); if let t = w.start() { tasks.append(t) } }
+        while let r = road, Double(r.next) < min(r.path.length - 20, along + Self.reach) {
+            road?.next += Self.stretch
+            tasks.append(Task { await read(r.path, from: r.next, done: r.done) })
+        }
+    }
+
+    private func read(_ path: RoutePath, from a: Int, done: @MainActor (LaneBook) -> Void) async {
+        let b = min(a + Self.stretch, Int(path.length)), first = max(0, a - 60), last = min(Int(path.length), b + 60), session = session
+        let wanted = Self.covering(path, from: first, to: last)
+        let question = Self.question(stride(from: Double(first), through: Double(last), by: 60).map { path.coordinate(at: $0) }), asks = Self.asks(question)
+        async let answer = Self.kept(asks, name: question, on: session, for: 30, check: { LaneMap(json: $0) != nil })
+        var photos = AerialPhotos()
+        await withTaskGroup(of: AerialPhotos.Tile?.self) { group in
+            for m in wanted {
+                guard let query = Self.query(m, half: 150, pixels: 1000) else { continue }
+                let asks = Self.pictures.map { URLRequest(url: URL(string: $0 + "?" + query)!) }
+                group.addTask {
+                    guard let data = await Self.kept(asks, name: query, on: session, for: 365, check: { Self.image($0) != nil }), let image = Self.image(data) else { return nil }
+                    return AerialPhotos.Tile(image, middle: m, half: 150)
+                }
+            }
+            for await tile in group { if let tile { photos.tiles.append(tile) } }
+        }
+        let all = photos
+        func book(_ map: LaneMap?) async -> LaneBook? {
+            await Task.detached(priority: .utility) { LaneBook(path, from: first, to: last, photos: all, map: map)?.only(a, b) }.value
+        }
+        // The photos alone already tell most of it. What the map adds may come a good while later.
+        if let plain = await book(nil), !Task.isCancelled { done(plain) }
+        if let map = await answer.flatMap({ LaneMap(json: $0) }), !Task.isCancelled, let better = await book(map), !Task.isCancelled { done(better) }
+    }
+
+    func stop() { tasks.forEach { $0.cancel() }; tasks = []; road = nil; waiting = [] }
 
     /// Deletes everything kept on the phone.
     static func forget() { try? FileManager.default.removeItem(at: folder) }
@@ -82,8 +126,30 @@ final class JunctionData {
 
     // MARK: What is asked for
 
+    /// Middles of squares 300 metres wide that show every metre of a stretch well away from their edges.
+    static func covering(_ path: RoutePath, from first: Int, to last: Int) -> [CLLocationCoordinate2D] {
+        var middles: [CLLocationCoordinate2D] = []
+        for s in stride(from: Double(first), through: Double(last), by: 5) {
+            let c = path.coordinate(at: s)
+            guard !middles.contains(where: { let o = Geo.offset(from: $0, to: c); return max(abs(o.east), abs(o.north)) < 115 }) else { continue }
+            // A little further on, so that it reaches as far as it can.
+            middles.append(path.coordinate(at: min(Double(last), s + 105)))
+        }
+        return middles
+    }
+
+    private static func asks(_ question: String) -> [URLRequest] {
+        maps.map { host in
+            var ask = URLRequest(url: URL(string: host)!)
+            ask.httpMethod = "POST"
+            ask.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
+            ask.httpBody = Data(("data=" + (question.addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? "")).utf8)
+            return ask
+        }
+    }
+
     /// Only the box, the size and the format. Nil outside the mainland US, which these pictures cover.
-    private static func query(_ c: CLLocationCoordinate2D) -> String? {
+    private static func query(_ c: CLLocationCoordinate2D, half: Double = JunctionData.half, pixels: Int = JunctionData.pixels) -> String? {
         guard (24.5...49.5).contains(c.latitude), (-125 ... -66.5).contains(c.longitude) else { return nil }
         let r = 6_378_137.0, x = r * c.longitude * .pi / 180, y = r * log(tan(.pi / 4 + c.latitude * .pi / 360)), h = half / cos(c.latitude * .pi / 180)
         return ["bbox": String(format: "%.2f,%.2f,%.2f,%.2f", x - h, y - h, x + h, y + h), "bboxSR": "3857", "imageSR": "3857",
@@ -91,9 +157,14 @@ final class JunctionData {
                            "interpolation": "RSP_BilinearInterpolation", "f": "image"].map { "\($0.key)=\($0.value)" }.sorted().joined(separator: "&")
     }
 
+    /// The roads with their tags at places along the way.
+    static func question(_ places: [CLLocationCoordinate2D]) -> String {
+        "[out:json][timeout:25];(" + places.map { String(format: "way(around:20,%.5f,%.5f)", $0.latitude, $0.longitude) + roads + ";" }.joined() + ");out tags geom;"
+    }
+    private static let roads = "[highway~\"^(motorway|trunk|primary|secondary|tertiary|unclassified|residential|service|living_street)(_link)?$\"]"
+
     /// Roads with their tags around the corners, and around the road leading up to each.
     static func question(_ corners: ArraySlice<RouteCorner>, _ path: RoutePath) -> String {
-        let roads = "[highway~\"^(motorway|trunk|primary|secondary|tertiary|unclassified|residential|service|living_street)(_link)?$\"]"
         func around(_ r: Int, _ c: CLLocationCoordinate2D) -> String { String(format: "way(around:%d,%.5f,%.5f)", r, c.latitude, c.longitude) + roads + ";" }
         return "[out:json][timeout:25];(" + corners.map { c in
             around(60, c.exitPoint) + stride(from: 60.0, through: 360, by: 60).filter { c.start - $0 > 0 }.map { around(20, path.coordinate(at: c.start - $0)) }.joined()

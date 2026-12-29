@@ -124,6 +124,11 @@ struct ActiveRoute {
     func nextManeuver(after along: Double) -> Maneuver? { maneuvers.first { $0.along > along } }
 }
 
+extension Maneuver {
+    /// The side of the road to be on for it, -1 or 1. A way back round to the right begins on the right.
+    var side: Int? { kind == .uTurn ? (angle > 0 ? 1 : -1) : kind.side }
+}
+
 extension MKPolyline {
     var coordinates: [CLLocationCoordinate2D] {
         var c = [CLLocationCoordinate2D](repeating: .init(), count: pointCount)

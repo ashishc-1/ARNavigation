@@ -130,6 +130,20 @@ struct PathPlan {
     /// From there on the plan alone knows the way, as round a U-turn.
     mutating func hold(from i: Int) { for k in way.indices where k >= i { weight[k] += 1 / (0.5 * 0.5) / Self.repeated } }
 
+    /// Over into another lane, `off` metres right of the way, from here to there. The model would stay in the lane it is in.
+    mutating func shift(to off: Double, from: Int, until: Int) {
+        guard until > from else { return }
+        for i in way.indices where i > from {
+            let share = i < until ? 0.3 * (1 - Double(i - from) / Double(until - from)) + 0.02 : 0.02
+            weight[i] *= share
+            pull[i] *= share
+            guard i >= until else { continue }
+            let w = 1 / (0.5 * 0.5) / Self.repeated
+            weight[i] += w
+            pull[i] += w * off
+        }
+    }
+
     /// Something at one spot that the path should pass at `off` metres right of the way, good to `spread` metres.
     mutating func pass(at i: Int, off: Double, spread: Double) {
         guard way.indices.contains(i) else { return }

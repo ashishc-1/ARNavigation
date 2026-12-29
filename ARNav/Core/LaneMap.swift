@@ -101,6 +101,35 @@ struct LaneMap {
         return n > 0 ? n : nil
     }
 
+    /// For places along a road, metres east and north of `origin` with the way it goes there: how many lanes the map has going that
+    /// way, and how far right of the place the left edge of the leftmost one lies. NaN where it does not say.
+    func lanes(at places: [SIMD2<Double>], way: [SIMD2<Double>], from origin: CLLocationCoordinate2D) -> (count: [Double], left: [Double], apart: [Bool]) {
+        var count = [Double](repeating: .nan, count: places.count), left = count, apart = [Bool](repeating: false, count: places.count), least = [Double](repeating: .infinity, count: places.count)
+        guard let first = places.first else { return (count, left, apart) }
+        let low = places.reduce(first) { simd_min($0, $1) } - 30, high = places.reduce(first) { simd_max($0, $1) } + 30
+        for w in ways {
+            let p = w.geometry!.map { q -> SIMD2<Double> in let o = Geo.offset(from: origin, to: .init(latitude: q.lat, longitude: q.lon)); return [o.east, o.north] }, tags = w.tags!
+            let told = ["lanes", "lanes:forward", "lanes:backward"].contains { tags[$0] != nil }, ways = [true, false].map { Self.lanes(tags, along: $0) }
+            for (a, b) in zip(p, p.dropFirst()) where simd_length(b - a) > 0.5 {
+                let l = simd_min(a, b), h = simd_max(a, b)
+                guard l.x < high.x, l.y < high.y, h.x > low.x, h.y > low.y else { continue }
+                let long = simd_length(b - a), u = (b - a) / long
+                for i in places.indices {
+                    let m = simd_dot(places[i] - a, u), same = simd_dot(way[i], u)
+                    guard m > -3, m < long + 3, abs(same) > 0.93, let lanes = ways[same > 0 ? 0 : 1] else { continue }
+                    let off = simd_dot(a + u * max(0, min(long, m)) - places[i], SIMD2(way[i].y, -way[i].x))
+                    guard abs(off) < 14, abs(off) < least[i] else { continue }
+                    least[i] = abs(off)
+                    count[i] = told ? Double(lanes.count) : .nan
+                    left[i] = off + lanes[0] - Self.laneWidth / 2
+                    // Nobody may drive it the other way: then there is no oncoming traffic on it.
+                    apart[i] = ways[same > 0 ? 1 : 0] == nil
+                }
+            }
+        }
+        return (count, left, apart)
+    }
+
     /// The lane a turn ends in: the nearest one on the turn's own side, as the rules have it. Metres right of the map's line there.
     /// `count` is how many lanes go that way. It is `certain` on a carriageway of its own and on a plain road with a lane each
     /// way. Where a wide road for both directions meets a junction, the other side grows lanes for turning, the middle of the

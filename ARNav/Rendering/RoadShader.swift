@@ -177,6 +177,29 @@ fragment float4 roadFragment(Varying in [[stage_in]], constant Uniforms &u [[buf
         color = lit(clamp(min(0.26 + 0.55 * around, 0.56) + 0.8 * (here - around) + 0.10 * rim, 0.05, 0.75)) * a;
         return float4(color, a) * visible;
     }
+    if (in.mode == 1) { // the lane to move into, with arrows painted flat on the road
+        float side = in.info.w < 0 ? -1.0 : 1.0, cue = abs(in.info.w);
+        float across = in.info.x * side; // metres toward the outside of the move
+        // Arrows painted flat on the road, stretched along it the way real lane markings are. Each drifts across the
+        // lane, appearing from nothing at one side and gone before it starts over, one row after the other.
+        float line = in.info.y / 13.0, row = fract(line) * 13.0 - 6.5, wide = px * hw;
+        float beat = fract(time * 0.55 - floor(line) * 0.3);
+        float u = across - (beat - 0.5) * 1.5; // 0 at the middle of the arrow, positive toward its tip
+        float inHead = smoothstep(-0.02, 0.06 + wide, u + 0.05) * smoothstep(-0.02, 0.10 + py, (1.0 - u) * 2.76 - abs(row));
+        float inShaft = smoothstep(-0.02, 0.06 + wide, u + 0.95) * (1 - smoothstep(0.0, 0.04 + wide, u)) * smoothstep(-0.02, 0.08 + py, 0.95 - abs(row));
+        float mark = max(inHead, inShaft);
+        mark *= smoothstep(0.0, 0.30, beat) * (1 - smoothstep(0.62, 0.97, beat));
+        // Each arrow comes and goes as a whole, by where its middle is, and never half faded.
+        float middle = ahead - row;
+        mark *= inside * (1 - smoothstep(1.6, 4.0, py)) * smoothstep(11.0, 15.0, middle) * (1 - smoothstep(38.0, 50.0, middle));
+        float edge = smoothstep(0.80, 0.98, e) * inside;
+        float base = inside * (0.20 + 0.03 * cos(time * 3.4)) + edge * 0.22;
+        float halo = exp(-outside * 9.0) * (1 - inside);
+        float fade = smoothstep(5.0, 11.0, ahead) * (1 - smoothstep(34.0, 56.0, ahead));
+        color = float3(0.05, 0.80, 0.38) * (base + halo * 0.18) * fade; a = max(base, halo * 0.10) * fade;
+        color = mix(color, float3(0.62, 1.0, 0.76), mark); a = max(a, mark * 0.95);
+        color *= cue; a *= cue;
+    }
     float k = visible * in.alpha;
     return float4(color * k, a * k);
 }

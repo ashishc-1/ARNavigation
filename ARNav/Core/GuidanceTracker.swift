@@ -46,6 +46,9 @@ struct RenderState {
     /// 0 to 1: how strongly to show the lane to move into, and which side it is on.
     var laneCue = 0.0
     var laneSide = 0
+    /// The way in the car's own lane while the band swings over into the next, and how far to the side of it that one lies.
+    var laneWay: RoadLine?
+    var laneAside: Double?
     var laneWidth = 3.5
 
     /// The line with heights and directions, out to `range` metres.
@@ -142,6 +145,26 @@ struct GuidanceTracker {
     private var newRoadSeen = 0.0
     /// Pictures from above of the junctions on the route, as far as there are any.
     var pictures: [RoadPicture] = [] { didSet { matchLanes() } }
+    /// The lanes of the road along the route, read from photos, as far as they have come.
+    var book: RoadBook?
+    private var sense = LaneSense()
+    /// Lines and road edges beside the car as the driving model sees them, metres right of it.
+    private var beside: (lines: [Double?], edges: [Double?], blur: [Double], tracks: [(at: Double, blur: Double)], time: Double)?
+    /// The lanes around the car by photo and camera together. The camera alone often misses that there is another lane.
+    private(set) var road: LaneLayout?
+    private var roadSeen = -Double.infinity
+    /// How likely there is a lane to go to on either side.
+    private(set) var likely = (left: 0.0, right: 0.0)
+    private var firmAt = 0.0
+    private var saw = [0.0, 0.0], sawAt = [0.0, 0.0]
+    private var barredAt = (left: -Double.infinity, right: -Double.infinity), parkedAt = -Double.infinity, readAt = -Double.infinity
+    /// A lane change that is due and possible: to which side, where the new lane's middle lies, on the scale of `moved`, and how
+    /// far the band has swung over to it, 0 to 1.
+    private var moved: Double { sense.moved }
+    private var ownLane: RoadLine?
+    private var placedAt = -Double.infinity, restUntil = -Double.infinity
+    private var change: (side: Int, to: Double, line: Double)?, swing = Eased(0), dueSince: Double?
+    private var ahead: (cars: [RoadReading.Vehicle], time: Double) = ([], -.infinity)
     /// What the map of lanes knows of a turn on the route: the lane it ends in and how many lanes may turn that way.
     struct Exit { var corner: RouteCorner, lane: RoadPicture.Lane, turning: Int
         /// The way of a ramp or slip lane, where it has one of its own; see `LaneMap.bend`.
@@ -328,7 +351,7 @@ struct GuidanceTracker {
     /// and on a road with one lane there is nothing to stay in.
     var advice: LaneAdvice? {
         guard let a = planner.advice, let n = a.lanes else { return nil }
-        if n == 0 { guard let l = lanes.layout, l.left + l.right > 0 || l.leftBarred || l.rightBarred else { return nil } }
+        if n == 0 { guard let l = road ?? lanes.layout, l.left + l.right > 0 || l.leftBarred || l.rightBarred else { return nil } }
         return a
     }
     var maneuver: Maneuver? { isLost ? nil : route?.nextManeuver(after: along) }
@@ -346,6 +369,13 @@ struct GuidanceTracker {
         onRoute = true
         // With a new route on the way, what the camera has seen of the road stays true.
         let going = isLost
+        book = nil
+        sense.reset()
+        road = nil
+        saw = [0, 0]
+        change = nil
+        dueSince = nil
+        swing = Eased(0)
         isLost = false
         hopelessSince = nil
         placed = nil
@@ -520,8 +550,164 @@ struct GuidanceTracker {
             let measured = Geo.wrap180(route.path.bearing(at: along + 18, span: 12) - atan(seen.slope) * 180 / .pi - h)
             if abs(measured) < 15 { headingBias += (measured - headingBias) * 0.12 }
         }
-        planner.update(time: r.time, maneuver: maneuver, distance: (maneuver?.along ?? along) - along, speed: speed, layout: lanes.layout, traffic: traffic,
-                       turning: maneuver?.kind.side.flatMap { side in route.flatMap { map?.turning(side, at: $0.path.coordinate(at: along), heading: $0.path.bearing(at: along)) } } ?? 1)
+        ahead = (r.vehicles, r.time)
+        senseLane(at: r.time)
+        // Where there are photos but they do not settle it, the camera alone is not enough to send anyone into another lane.
+        var layout = road ?? lanes.layout
+        if road == nil, book != nil { layout?.left = 0; layout?.right = 0 }
+        planner.update(time: r.time, maneuver: maneuver, distance: (maneuver?.along ?? along) - along, speed: speed, layout: layout, traffic: traffic,
+                       turning: max(maneuver?.side.flatMap { side in route.flatMap { map?.turning(side, at: $0.path.coordinate(at: along), heading: $0.path.bearing(at: along)) } } ?? 1,
+                                    // Near the junction there may be more lanes to turn from than here.
+                                    maneuver.flatMap { m in exits.first { abs($0.corner.at - m.along) < 1 }?.turning } ?? 1))
+    }
+
+    /// Finds the car's lane among those the photos show, and from it how many lie to either side.
+    private mutating func senseLane(at time: Double) {
+        if clock - roadSeen > 2 { road = nil }
+        guard onRoute, let path = route?.path, let here = book?[along], let h = direction, corner.map({ along < $0.start - 8 }) ?? true, pace > 1 || road == nil else { return }
+        let way = path.bearing(at: along, span: 24), a = way * .pi / 180
+        var s = LaneSense.Signs()
+        if let b = beside, abs(b.time - time) < 0.6 {
+            s.left = b.lines[1]
+            s.right = b.lines[2]
+            s.beyondLeft = b.lines[0] != nil
+            s.beyondRight = b.lines[3] != nil
+            s.edgeLeft = b.edges[0]
+            s.edgeRight = b.edges[1]
+            s.blurLeft = b.blur[0]
+            s.blurRight = b.blur[1]
+            s.tracks = b.tracks
+        }
+        let seen = lanes.layout
+        s.yellow = seen.flatMap { l in l.lines.last { $0.x < l.center }?.yellow } ?? false
+        if let g = position {
+            let o = Geo.offset(from: path.coordinate(at: along), to: g), off = learnt?.off ?? .zero
+            s.gps = (o.east + off.x) * cos(a) - (o.north + off.y) * sin(a)
+        }
+        // The map's line may run at a slant to the road: then the lanes slide sideways under it.
+        let slant = (book?.shift(from: along, to: along + 16) ?? 0) / 16
+        sense.look(s, on: here, drift: pace * (sin(Geo.wrap180(h - way) * .pi / 180) - slant), at: time)
+        // How likely the photos have a lane one or two lanes over, on the road ahead, where the change would happen.
+        guard let book else { return }
+        let end = min(max(50, pace * 5), max(20, (maneuver?.along ?? .infinity) - along - 12)), wide = max(3, min(4, seen?.width ?? here.width))
+        let places = stride(from: 0.0, through: end, by: 5).filter { book[along + $0] != nil }.map { (at: along + $0, over: book.shift(from: along, to: along + $0)) }
+        guard places.count > 5 || places.count * 5 > Int(end) else { return }
+        let own = s.left.flatMap { l in s.right.map { (l + $0) / 2 } } ?? 0
+        func photo(_ side: Double) -> Double {
+            let v = places.map { p in sense.mean { y in book.lane(at: p.at, right: y + own + p.over + side * wide) } }.sorted()
+            return v[v.count / 2]
+        }
+        // Where even the best reading of the photo fits badly, it says little.
+        let clear = max(0, min(1, places.compactMap { book[$0.at]?.sure }.sorted().dropFirst(places.count / 2).first ?? 0) / 1.5)
+        /// The same with what the camera sees: a line beyond our own means a lane, and the road has to reach that far.
+        let missing = places.compactMap { book[$0.at] }.filter { $0.told > $0.count }.count * 2 > places.count
+        /// How much more likely what the camera sees makes a lane there, as a logarithm; nil when it sees nothing of it just now.
+        func signs(_ side: Double) -> Double? {
+            if side > 0 ? s.beyondRight : s.beyondLeft { return log(12) }
+            var sum = 0.0, any = false
+            if let e = side > 0 ? s.edgeRight : s.edgeLeft {
+                let line = (side > 0 ? s.right : s.left) ?? own + side * wide / 2, blur = 0.4 + (side > 0 ? s.blurRight : s.blurLeft)
+                let fits = 1 / (1 + exp(-1.7 * (abs(e - line) - 2.5) / blur))
+                sum += log(max(0.05, min(4, fits / (1 - fits))))
+                // The map counts more lanes than the photo shows, and there is room for one.
+                if missing, fits > 0.6 { sum += log(2.5) }
+                any = true
+            }
+            // A broken white line is painted between lanes that go the same way, not along parked cars or a bicycle lane.
+            let mine = seen.flatMap { l in side > 0 ? l.lines.first { $0.x > l.center } : l.lines.last { $0.x < l.center } }
+            if let mine, mine.crossable, !mine.closes { sum += log(4); any = true }
+            return any ? sum : nil
+        }
+        // What was seen a moment ago still holds: lines and edges go unread for a second all the time.
+        func odds(_ side: Double) -> Double {
+            let k = side > 0 ? 1 : 0, dt = min(1, max(0, time - sawAt[k]))
+            if let now = signs(side) { saw[k] += (now - saw[k]) * (1 - exp(-dt / 0.6)) } else { saw[k] *= exp(-dt / 6) }
+            sawAt[k] = time
+            let p = max(0.01, min(0.99, 0.5 + (photo(side) - 0.5) * clear)), o = p / (1 - p) * exp(saw[k])
+            return o / (1 + o)
+        }
+        // What forbids a change is remembered for a while: a solid line, yellow paint, and cars parked along the kerb.
+        if let l = seen {
+            readAt = time
+            if l.leftBarred || s.yellow { barredAt.left = time } else if l.left > 0 { barredAt.left = -.infinity }
+            if l.rightBarred { barredAt.right = time } else if l.right > 0 { barredAt.right = -.infinity }
+        }
+        if traffic.standing(ownSpeed: pace).contains(where: { abs($0 - own - wide) < 1.4 }) { parkedAt = time }
+        var l = seen ?? LaneLayout(lines: [], slope: 0, center: own, width: wide, left: 0, right: 0)
+        var onLeft = odds(-1), onRight = odds(1)
+        let spots = places.compactMap { book[$0.at] }
+        func mostly(_ holds: (LaneBook.Spot) -> Bool) -> Bool { spots.filter(holds).count * 2 > spots.count }
+        // On a road for both ways, what lies to the left is most likely oncoming traffic. Only a white broken line that the camera
+        // sees there says otherwise.
+        if !mostly(\.apart), (seen?.left ?? 0) == 0 || photo(-1) < 0.4 { onLeft = 0 }
+        // One lane more than the map knows, along the kerb: more often a place to park or a bicycle lane.
+        if mostly({ $0.told > 0 && $0.count > $0.told }), (seen?.right ?? 0) == 0, !s.beyondRight { onRight = onRight * 0.25 / (1 - onRight * 0.75) }
+        if time - barredAt.left < 15 { onLeft = 0; l.leftBarred = true }
+        if time - barredAt.right < 15 { onRight = 0; l.rightBarred = true }
+        if time - parkedAt < 8 { onRight = 0 }
+        // Nobody is sent across a line that the camera has not seen yet: it may be a solid one.
+        if time - readAt > 10 { onLeft = min(onLeft, 0.8); onRight = min(onRight, 0.8) }
+        // A suggestion that no longer holds goes at once, and one that nothing bears out any more after three seconds.
+        if let a = planner.advice, a.reason == .turn, (a.lanes ?? 0) > 0, case let now = a.side > 0 ? onRight : onLeft {
+            if now > 0.85 { firmAt = time }
+            if change == nil, now < 0.5 || time - firmAt > 3 { if a.side > 0 { onRight = 0 } else { onLeft = 0 } }
+        } else { firmAt = time }
+        if onLeft > 0.85 { l.left = max(l.left, min(photo(-2), onLeft) > 0.85 ? 2 : 1) } else if onLeft < 0.15 { l.left = 0 }
+        if onRight > 0.85 { l.right = max(l.right, min(photo(2), onRight) > 0.85 ? 2 : 1) } else if onRight < 0.15 { l.right = 0 }
+        likely = (onLeft, onRight)
+        l.leftKnown = onLeft > 0.85 || onLeft < 0.15 || seen?.leftKnown ?? false
+        l.rightKnown = onRight > 0.85 || onRight < 0.15 || seen?.rightKnown ?? false
+        guard l.leftKnown || l.rightKnown else { return }
+        road = l
+        roadSeen = clock
+    }
+
+    /// Swings the band over into the next lane when a turn needs it, as soon as that lane is free. Nobody has to begin to steer
+    /// first. What drives behind the car cannot be seen, so it is up to the driver to look.
+    private mutating func changeLane(_ dt: Double) {
+        let due = planner.advice.flatMap { a in a.reason == .turn && (a.lanes ?? 0) > 0 ? a.side : nil }
+        if due == nil { dueSince = nil } else if dueSince == nil { dueSince = clock }
+        // The new lane lies beyond one certain line. That one is followed while the car crosses it, however faint it gets.
+        if var c = change, let b = beside, b.time > placedAt, clock - b.time < 0.6 {
+            placedAt = b.time
+            let now = c.line - moved, side = Double(c.side), k = c.side > 0 ? 1 : 0
+            if let near = b.tracks.prefix(4).min(by: { abs($0.at - now) < abs($1.at - now) }), abs(near.at - now) < 1.4 {
+                c.line += (near.at - now) * 0.12 / near.blur * 0.3
+            }
+            var to = c.line - moved + side * (road?.width ?? 3.5) / 2
+            // And the car stays clear of where the road ends.
+            if let e = b.edges[k], b.blur[k] < 0.6 { to = side > 0 ? min(to, max(0, e - 1.5)) : max(to, min(0, e + 1.5)) }
+            c.to += (moved + to - c.to) * 0.4
+            change = c
+        }
+        if let c = change {
+            let left = c.to - moved, wide = road?.width ?? 3.5
+            // Done, no longer wanted, or the car turned out to be in another lane than thought.
+            // With the line a metre to the other side, the car is in its new lane, in the middle of it or not.
+            let there = left * Double(c.side) < wide / 2 - 0.9
+            if there { restUntil = clock + 3; planner.arrive() }
+            if there || abs(left) > wide * 1.7 || (due != c.side && abs(left) > wide * 0.6) || clock - roadSeen > 2 { change = nil }
+        }
+        if change == nil, clock > restUntil, let side = due, let l = road, (side > 0 ? l.right : l.left) > 0, pace > 3, clock - (dueSince ?? clock) > 0.5, let here = book?[along] {
+            // The middle of the next lane over: from the lines beside the car if they are seen, or else by the photo.
+            let mine = beside.flatMap { b in clock - b.time < 0.6 ? b.lines[1].flatMap { a in b.lines[2].map { (a + $0) / 2 } } : nil }
+            let photo = (0..<here.count).map { here.middle($0) - sense.place }.filter { Double(side) * $0 > l.width * 0.55 }.min { abs($0) < abs($1) }
+            // A lane is a lane wide, and the car stays clear of where the road ends.
+            var next = mine.map { $0 + Double(side) * l.width } ?? Double(side) * max(l.width * 0.8, min(l.width * 1.2, photo.map(abs) ?? l.width))
+            if let b = beside, clock - b.time < 0.6, let e = b.edges[side > 0 ? 1 : 0], b.blur[side > 0 ? 1 : 0] < 0.8 { next = side > 0 ? max(l.width * 0.7, min(next, e - 1.6)) : min(-l.width * 0.7, max(next, e + 1.6)) }
+            if isFree(next) {
+                let line = beside.map { $0.tracks[side > 0 ? 2 : 1].at } ?? next, between = next - Double(side) * l.width / 2
+                change = (side, moved + next, moved + (abs(line - between) < 1.2 ? line : between))
+                swing = Eased(0)
+            }
+        }
+        swing.move(to: change.map { isFree($0.to - moved) || abs($0.to - moved) < 1.8 ? 1 : 0 } ?? 0, time: 1.2, dt: dt)
+    }
+
+    /// Whether nobody drives in the lane that far to the right, beside the car's nose or shortly ahead.
+    private func isFree(_ aside: Double) -> Bool {
+        guard clock - ahead.time < 1 else { return true }
+        return !ahead.cars.contains { abs($0.x - aside) < 1.5 && $0.distance < 5 + pace * 0.9 }
     }
 
     /// True when the route does not bend within the stretch where lines are read.
@@ -674,6 +860,13 @@ struct GuidanceTracker {
     /// Takes in what the driving model saw. `mounting` is the one it was given for that frame.
     mutating func add(_ v: DrivingView, mounting: CameraPose) {
         view = v
+        do {
+            // Nearly seven metres ahead, the closest place that is well in view.
+            let a = -mounting.yawOffset
+            func at(_ line: [DrivingView.Spot]) -> Double { line[6].x * cos(a) + line[6].y * sin(a) }
+            beside = (zip(v.lines, v.lineChance).map { $1 > 0.5 ? at($0) : nil }, zip(v.edges, v.edgeDoubt).map { $1 < 2 ? at($0) : nil }, v.edgeDoubt,
+                      zip(v.lines, v.lineChance).map { (at($0), 0.2 + 0.4 * (1 - $1)) } + zip(v.edges, v.edgeDoubt).map { (at($0), 0.3 + $1) }, v.time)
+        }
         if v.lead.chance > 0.5, v.lead.y > 1.5, v.lead.y < 90 {
             let turn = -mounting.yawOffset, c = cos(turn), s = sin(turn)
             let seen = odometer.frame(at: v.time).ground(SIMD2(v.lead.x * c + v.lead.y * s, v.lead.y * c - v.lead.x * s))
@@ -1000,16 +1193,19 @@ struct GuidanceTracker {
     private func cannotMake(_ c: RouteCorner, done: Double, heading h: Double, past: Double) -> Bool {
         if done * abs(c.angle) < -35 { return true }
         guard done < 0.15 else { return false }
+        // Steering into it already.
+        if done > 0.03, bend * (c.angle > 0 ? 1 : -1) > 0.012 { return false }
         // The way back runs beside the old road, so there is no crossing to measure to.
         if c.around { return past < -14 }
         guard let road = newRoadHere(), abs(road.way.x) > 0.3 else { return false }
         // Metres straight on to the lane the turn ends in. GPS may have them wrong by a few.
         let ahead = road.point.y - road.point.x * road.way.y / road.way.x
-        if ahead < -4 { return true }
+        let unsure = laneIsKnown(c) ? 2 * (onPicture?.spread ?? 1) : 2
+        if ahead < -3 - unsure { return true }
         // Braking evenly up to the bend, and through it at the speed the tyres are good for.
         let half = tan(min(abs(c.left(from: h)), 130) * .pi / 360)
         return !stride(from: min(2, pace), through: pace, by: 0.5).contains { v in
-            let room = ahead + 2 - v * v / Self.grip * half
+            let room = ahead + 1 + unsure - v * v / Self.grip * half
             return room > 0.5 && (pace * pace - v * v) / (2 * room) < Self.brake
         }
     }
@@ -1026,6 +1222,9 @@ struct GuidanceTracker {
         exits = []
         pictures = []
         onPicture = nil
+        book = nil
+        road = nil
+        change = nil
         sign.reset()
         planner.reset()
         straightOn()
@@ -1254,8 +1453,11 @@ struct GuidanceTracker {
             queue = (queue.map { $0.place + (seen - $0.place) * (1 - exp(-dt / 0.5)) } ?? seen, clock)
         } else if let q = queue, past || clock - q.time > 1.5 || pace > 5.5 || turning || leadPace > 3 { queue = nil }
         // Lines that go unread for a moment do not end the suggestion.
-        if lanes.layout != nil { linesSeen = clock }
-        let target = (planner.advice?.lanes ?? 0) > 0 && clock - linesSeen < 3 ? 1.0 : 0
+        if lanes.layout != nil || (road != nil && clock - roadSeen < 0.5) { linesSeen = clock }
+        changeLane(dt)
+        // Nearly there, the band lies in that lane itself.
+        let there = change.map { abs($0.to - moved) < (road?.width ?? 3.5) * 0.5 } ?? false
+        let target = (planner.advice?.lanes ?? 0) > 0 && clock - linesSeen < 3 && clock > restUntil && !there ? 1.0 : 0
         if target > 0 { cueSide = planner.advice!.side }
         cue.move(to: target, time: 0.8, dt: dt)
         // Before the car has moved, GPS cannot say which way it faces. It is taken to stand along the route; the model's
@@ -1268,7 +1470,9 @@ struct GuidanceTracker {
         // Facing away from the route with no turn under way: any line drawn now would be nonsense.
         let lost = corner == nil && abs(Geo.wrap180(h - path.bearing(at: along))) > 100
         guard !lost, var fresh = freshLine(path, heading: h) else { steadier.reset(); band.reset(); return }
-        fresh.points = chosen(path, round: fresh, heading: h)
+        let (points, stay) = chosen(path, round: fresh, heading: h)
+        fresh.points = points
+        ownLane = stay.map { p in RoadLine(points: p, along: p.indices.map { odometer.gone + Double($0) }) }
         approach(fresh, h, dt)
         // The pin only says how far to go. The line stays on the road and stops there.
         let left = max(0, Int(finish - along))
@@ -1305,9 +1509,10 @@ struct GuidanceTracker {
     }
 
     /// The one path to take, seen from the car: chosen as a whole between the plan, the model's path and the car ahead.
-    private func chosen(_ route: RoutePath, round line: RoadLine, heading h: Double) -> [SIMD2<Double>] {
+    private func chosen(_ route: RoutePath, round line: RoadLine, heading h: Double) -> (way: [SIMD2<Double>], stay: [SIMD2<Double>]?) {
+        var stay: [SIMD2<Double>]?
         let around = corner?.around == true, plain = around ? nil : plainWay(route, heading: h)
-        guard var path = PathPlan(way: plain?.points ?? PathPlan.even(line.points)) else { return line.points }
+        guard var path = PathPlan(way: plain?.points ?? PathPlan.even(line.points)) else { return (line.points, nil) }
         let begin = around ? untilRound : Int.max, found = corner.map(laneIsKnown) ?? false
         if let q = queue, case let p = odometer.frame.view(q.place), p.y > 2 {
             // Behind a waiting car the way leads up to it. At walking pace the model's path is a stub that wavers, and now and
@@ -1324,8 +1529,14 @@ struct GuidanceTracker {
             }
             path.end(in: found ? .found(spread: onPicture?.spread ?? 1) : laneIsLikely(c) ? .byGPS : .guessed, aside: plain.aside)
         } else { path.keep() }
+        if let c = change, swing.value > 0.02 {
+            stay = PathPlan.even(path.solve())
+            // Evenly over, in about three seconds, and there before the turn begins.
+            let begin = max(3, Int(pace * 0.35)), limit = (plain?.aside.keys.min()).map { $0 - 8 } ?? .max
+            path.shift(to: (c.to - moved) * min(1, swing.value), from: begin, until: min(limit, begin + max(13, Int(pace * 2.4))))
+        }
         if let a = aim(RoadLine(points: path.way, along: [])), a.share > 0.05 { path.pass(at: Int(a.at), off: a.off, spread: 0.8 / a.share.squareRoot()) }
-        return PathPlan.even(path.solve())
+        return (PathPlan.even(path.solve()), stay)
     }
 
     /// How far along the line the car has taken the turn that comes next, once that turn is near.
@@ -1558,7 +1769,8 @@ struct GuidanceTracker {
                                stopFace: remainder(stopFace - odometer.facing, 2 * .pi),
                                hold: max(0, min(1, hold.value)), bar: max(0, min(1, bar.value)), red: max(0, min(1, red.value)), clear: max(0, min(1, softEnd.value)), cut: odometer.gone + cutShown.value, lead: leadShown, start: [startSide.value, startDown?.value ?? .infinity],
                                swing: maskFacing.map { max(-0.2, min(0.2, odometer.facing - $0)) } ?? 0, turnSign: scene.camera.flatMap { sign.seen(from: $0, pose: pose) },
-                               laneCue: max(0, min(1, cue.value)), laneSide: cueSide, laneWidth: lanes.layout?.width ?? 3.5)
+                               laneCue: max(0, min(1, cue.value)), laneSide: cueSide, laneWidth: (road ?? lanes.layout)?.width ?? 3.5)
+            if let c = change, let own = ownLane { state.laneWay = own; state.laneAside = c.to - moved }
             if let c = corner ?? corners.first, let e = exit(c) {
                 state.landing = (c.at, e.lane.right + Double(corner == c ? furtherIn : 0) * LaneMap.laneWidth * (c.angle < 0 ? 1 : -1))
             }

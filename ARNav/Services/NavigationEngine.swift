@@ -156,13 +156,31 @@ final class NavigationEngine: NSObject, ObservableObject, CLLocationManagerDeleg
             requestID += 1
             destination = Destination(item)
             begin(own)
-            CameraService.shared.startVideo(recording: video)
+            startOnceRead(video)
         } else {
-            load(from: recording.start, to: Destination(item)) { CameraService.shared.startVideo(recording: video) }
+            load(from: recording.start, to: Destination(item)) { [weak self] in self?.startOnceRead(video) }
         }
     }
 
+    /// Before a real trip there is time to read the road while the route is chosen. A recorded drive waits for it a moment.
+    private func startOnceRead(_ video: URL) {
+        guard JunctionData.isOn, tracker.book == nil else { CameraService.shared.startVideo(recording: video); return }
+        message = "Reading the road…"
+        let id = requestID
+        let start = { [weak self] in
+            guard let self, self.requestID == id, self.start != nil else { return }
+            self.start = nil
+            self.message = nil
+            CameraService.shared.startVideo(recording: video)
+        }
+        self.start = start
+        Task { try? await Task.sleep(for: .seconds(12)); start() }
+    }
+    private var start: (() -> Void)?
+    private func roadRead() { start?() }
+
     func stop() {
+        start = nil
         requestID += 1
         timer?.invalidate()
         timer = nil
@@ -243,9 +261,18 @@ final class NavigationEngine: NSObject, ObservableObject, CLLocationManagerDeleg
             tracker.begin(active, at: now)
             // Loading for an older route stops when a new one begins.
             JunctionData.shared.load(tracker.turns, on: active.path) { [weak self] picture in
-                self?.tracker.pictures.append(picture)
+                guard let self else { return }
+                // Those of turns long past are let go.
+                self.tracker.pictures = self.tracker.pictures.filter { $0.corner.at > self.along - 300 } + [picture]
             } lanes: { [weak self] map in
                 self?.tracker.plan(with: map)
+            }
+            JunctionData.shared.read(active.path) { [weak self] part in
+                guard let self else { return }
+                var book = self.tracker.book ?? RoadBook()
+                book.add(part)
+                self.tracker.book = book
+                self.roadRead()
             }
         }
         phase = .navigating
@@ -412,6 +439,7 @@ final class NavigationEngine: NSObject, ObservableObject, CLLocationManagerDeleg
             if message == nil { message = "Rerouting…" }
             return
         }
+        if !simulated { JunctionData.shared.follow(along) }
         remainingDistance = max(0, route.path.length - along)
         remainingTime = route.expectedTime * remainingDistance / max(1, route.path.length)
         let due = Date().addingTimeInterval(remainingTime)

@@ -30,6 +30,16 @@ struct TrafficTracker {
     /// Speed over the ground of the nearest measurable vehicle in a lane; 0 is the car's own lane, -1 one to the left.
     func speed(inLane lane: Int, layout: LaneLayout) -> Double? { nearest(inLane: lane, layout: layout).map { max(0, $0) } }
 
+    /// Vehicles that stand still, metres right of the car, while the car drives past them: parked, or a queue in another lane.
+    func standing(ownSpeed: Double) -> [Double] {
+        guard ownSpeed > 5 else { return [] }
+        return tracks.compactMap { t in
+            guard let last = t.history.last, let first = t.history.first, last.time - first.time > 0.7, t.history.count >= 4 else { return nil }
+            let speed = (last.distance - first.distance) / (last.time - first.time) + t.history.map(\.own).reduce(0, +) / Double(t.history.count)
+            return abs(speed) < max(1.5, ownSpeed * 0.2) ? last.x : nil
+        }
+    }
+
     /// True when something in that lane is coming toward the car.
     func isOncoming(lane: Int, layout: LaneLayout) -> Bool { (nearest(inLane: lane, layout: layout) ?? 0) < -3 }
 
@@ -68,9 +78,20 @@ struct LanePlanner {
 
     mutating func reset() { self = LanePlanner() }
 
+    /// The car has just moved over a lane. Until the lanes around it have been read anew, no other is suggested.
+    mutating func arrive() {
+        guard var a = advice, a.reason == .turn, let n = a.lanes, n > 0 else { return }
+        a.lanes = n - 1
+        advice = a
+        turnCandidate = nil
+        settledUntil = arrivedAt + 6
+    }
+    private var arrivedAt = 0.0, settledUntil = -Double.infinity
+
     mutating func update(time: Double, maneuver: Maneuver?, distance: Double, speed: Double,
                          layout seen: LaneLayout?, traffic: TrafficTracker, turning: Int = 1) {
         var layout = seen
+        arrivedAt = time
         if let l = seen, l.left > 0, traffic.isOncoming(lane: -1, layout: l) { leftClosedUntil = time + 10 }
         if time < leftClosedUntil { layout?.left = 0 }
         // Someone driving in it shows that the road on the right is a lane.
@@ -79,7 +100,7 @@ struct LanePlanner {
             if time - rightProvenAt < 6 { layout?.right = 1; layout?.rightKnown = true }
         }
         // Once the line beside the car is solid it stays so up to the junction, also when it can no longer be read.
-        if let m = maneuver, let side = m.kind.side, let l = layout {
+        if let m = maneuver, let side = m.side, let l = layout {
             if side < 0 ? l.leftBarred : l.rightBarred { tooLate = (m.along, time) }
             else if side < 0 ? l.left > 0 : l.right > 0 { tooLate = nil }
         }
@@ -87,9 +108,10 @@ struct LanePlanner {
         if !late, var turn = LaneAdvice.advise(for: maneuver, distance: distance, speed: speed, layout: layout, turning: turning,
                                         stretch: advice?.reason == .turn ? 1.25 : 1) {
             // Mirror, signal, move: with less time than that before the turn, a move is not begun any more.
-            if (turn.lanes ?? 0) > 0, (advice?.lanes ?? 0) == 0, distance < max(80, speed * 9) { turn.lanes = nil }
+            if (turn.lanes ?? 0) > 0, (advice?.lanes ?? 0) == 0, distance < max(70, speed * 9) { turn.lanes = nil }
             candidate = nil
             weakSince = nil
+            if time < settledUntil, let a = advice, a.reason == .turn, a.side == turn.side { turn.lanes = min(turn.lanes ?? 0, a.lanes ?? 0) }
             // A changed reading has to last a second before the suggestion changes.
             // A lane that turns out to carry oncoming traffic is dropped at once.
             let oncoming = time < leftClosedUntil && turn.side < 0 && (advice?.lanes ?? 0) > 0
@@ -97,13 +119,13 @@ struct LanePlanner {
             else if turn == advice { turnCandidate = nil }
             else if turnCandidate?.advice != turn { turnCandidate = (turn, time) }
             // Losing sight of the lines for a moment is no reason to change what was known.
-            else if let c = turnCandidate, time - c.since > (turn.lanes == nil ? 12 : (turn.lanes ?? 0) > 0 ? 2 : 1.5) { advice = turn; turnCandidate = nil }
+            else if let c = turnCandidate, time - c.since > (turn.lanes == nil ? 12 : advice?.lanes == nil ? 0.5 : (turn.lanes ?? 0) > 0 ? 2 : 1.5) { advice = turn; turnCandidate = nil }
             return
         }
         if advice?.reason == .turn { advice = nil; quietUntil = time + 5 }
 
         // Close enough to a turn that changing lanes for speed would have to be undone.
-        let nearTurn = maneuver?.kind.side != nil && distance < max(600, speed * 45)
+        let nearTurn = maneuver?.side != nil && distance < max(600, speed * 45)
         guard let layout, !nearTurn, speed > 6 else {
             if advice != nil { advice = nil; quietUntil = time + Self.rest }
             candidate = nil
