@@ -1344,7 +1344,8 @@ final class CoreTests: XCTestCase {
             let x = s.line!.at(20).x
             jolt = max(jolt, abs(x - was - speed)); speed = x - was; was = x
         }
-        XCTAssertLessThan(jolt, 0.09)
+        // Straight there it would be a whole metre.
+        XCTAssertLessThan(jolt, 0.13)
         XCTAssertEqual(was, 1, accuracy: 0.06)
     }
 
@@ -1427,9 +1428,32 @@ final class CoreTests: XCTestCase {
                 v.lineChance[2] = Double(chance)
                 t.add(v, mounting: t.mounting)
             }
-            return try XCTUnwrap(t.state(pose: CameraPose(height: 1.22))?.line).at(22).x
+            // It leans over evenly on the way and is there where the turn begins.
+            return try XCTUnwrap(t.state(pose: CameraPose(height: 1.22))?.line).at(39).x
         }
         XCTAssertEqual(try beside(line: 0), 5 - 2.6, accuracy: 0.8)
         XCTAssertLessThan(abs(try beside(line: 1)), 0.4)
+    }
+
+    /// Up to a turn the line bends only one way, whatever the pieces it is made of do.
+    func testLineDoesNotSnakeUpToATurn() throws {
+        let turn = try XCTUnwrap(ActiveRoute(steps: [([at(0, 0), at(0, 90)], "Turn right onto Main St"), ([at(0, 90), at(200, 90)], "Arrive at the destination")], expectedTime: 60))
+        var t = GuidanceTracker()
+        for i in 0...80 {
+            let now = Double(i) / 20
+            t.add(pitch: 0, roll: 0, at: now)
+            if i % 20 == 0 {
+                _ = t.add(CLLocation(coordinate: at(0, 10 * now), altitude: 0, horizontalAccuracy: 5, verticalAccuracy: 5, course: 0, speed: 10, timestamp: Date()), age: 0, at: now)
+                if i == 0 { t.begin(turn, at: 0) }
+            }
+            t.advance(to: now)
+            // The model weaves: a metre to the left, then back.
+            var v = try view(time: now)
+            for k in v.path.indices { v.path[k].x = -sin(v.path[k].y / 8) }
+            t.add(v, mounting: t.mounting)
+        }
+        let p = try XCTUnwrap(t.state(pose: CameraPose(height: 1.22))?.line).points, ways = (4..<30).map { i in atan2(p[i + 1].x - p[i].x, p[i + 1].y - p[i].y) }
+        let bends = zip(ways, ways.dropFirst()).map { $1 - $0 }.filter { abs($0) > 0.004 }
+        XCTAssertLessThan(zip(bends, bends.dropFirst()).filter { $0 * $1 < 0 }.count, 2)
     }
 }

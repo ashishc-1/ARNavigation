@@ -143,7 +143,7 @@ struct GuidanceTracker {
     private var steadier = LineSteadier()
     /// The band as wide as the car that the line runs in. It lies still while the line makes its small corrections inside it,
     /// and moves, slowly, only when the plan really changes. It never lets the line out.
-    private var band = LineSteadier(time: 0.4, slack: 0.22, most: 0.3)
+    private var band = LineSteadier(time: 0.25, slack: 0.15, most: 0.25)
     private var leader = Leader()
     /// 0 to 1: how far the car ahead is the guide.
     private var following = Eased(0)
@@ -1324,6 +1324,7 @@ struct GuidanceTracker {
             }
         }
         moveOver(&fresh, dt)
+        straighten(&fresh)
         approach(fresh, h, dt)
         // The pin only says how far to go. The line stays on the road and stops there.
         let left = max(0, Int(finish - along))
@@ -1359,6 +1360,29 @@ struct GuidanceTracker {
         cutShown.move(to: end, time: coming ? 0.3 : 0.9, dt: dt)
     }
 
+    /// Up to a turn people drive straight on, or lean over evenly, and then turn. The pieces the line is made of there, the
+    /// model's way, the kerb and the map, each add a small bend of their own, and together they look like a snake. So from
+    /// the car to where the turn begins it is one even curve that bends only one way.
+    private func straighten(_ line: inout RoadLine) {
+        guard let t = turning, !t.corner.around else { return }
+        let p = line.points, side = Double(t.side)
+        func way(_ i: Int) -> Double { let d = p[i + 1] - p[i]; return atan2(d.x, d.y) }
+        // Well into the turn, and from there back to where it began.
+        guard let deep = (0..<max(0, p.count - 1)).first(where: { way($0) * side > abs(t.left) * .pi / 180 * 0.4 }), deep > 10 else { return }
+        var b = deep
+        while b > 6, way(b) * side > atan2(p[b].x, p[b].y) * side + 0.14 { b -= 1 }
+        guard b > 9 else { return }
+        // It starts the way the car is going and reaches that place with a single, even bend.
+        let end = p[b], first = p[1] - p[0], start = simd_length(first) > 0.01 ? simd_normalize(first) : [0, 1]
+        let middle = start * (simd_dot(end, start) / 2)
+        // Close to the turn there is no room left to change anything.
+        let share = min(1, Double(b - 9) / 8)
+        for i in 1..<b {
+            let u = Double(i) / Double(b), q = middle * (2 * u * (1 - u)) + end * (u * u)
+            line.points[i] += (q - p[i]) * share
+        }
+    }
+
     /// How far from the kerb people drive up to a right turn; measured on the test drives, 2.1 to 3.2 metres.
     private static let berth = 2.6
     /// Before a right turn the way leads along the kerb. Where the road widens into a lane for the turn, the model stays with
@@ -1371,7 +1395,7 @@ struct GuidanceTracker {
             if Double(begin) < pace * 8, begin > 8 {
                 let edge = kerb.points.map(odometer.frame.view)
                 // How far the kerb lies beside the line where it can be seen, well before the corner opens.
-                let gaps = stride(from: 5, through: min(28, begin - 3), by: 1).compactMap { i -> Double? in
+                let gaps = stride(from: 5, through: min(36, begin - 3), by: 1).compactMap { i -> Double? in
                     let way = simd_normalize(p[i + 1] - p[i - 1]), across = SIMD2(way.y, -way.x)
                     for (a, b) in zip(edge, edge.dropFirst()) {
                         let u = simd_dot(a - p[i], way), v = simd_dot(b - p[i], way)
@@ -1379,7 +1403,9 @@ struct GuidanceTracker {
                     }
                     return nil
                 }.sorted()
-                if gaps.count > 4, lineBeside < 0.35 { want = max(0, min(3.2, gaps[gaps.count / 3] - Self.berth)) }
+                // The narrowest place on the way counts. At a side street the kerb is gone for a few metres, and moving over
+                // into that gap and back again would look as if the way were not clear.
+                if gaps.count > 8, lineBeside < 0.35 { want = max(0, min(2.4, gaps[gaps.count / 10] - Self.berth)) }
             }
         }
         over.move(to: want * (1 - min(1, max(0, ownTurn.value))), time: 0.7, dt: dt)

@@ -49,11 +49,13 @@ struct LineSteadier {
     private var pace: [SIMD2<Double>] = []
     private var rest = 0.0
     /// Seconds the line takes to come round to a new look; close to the car it is quicker, to keep up with the steering.
+    /// Held longer, it lagged in every turn and swam like a snake. A little shake now and then is the smaller evil.
+    static let usual = 0.2
     private let time: Double, near = 0.4
     /// Metres the line may lie beside a new look without moving at all, and the most it is ever left beside it.
     private let slack: Double, most: Double
 
-    init(time: Double = 0.5, slack: Double = 0, most: Double = .infinity) { self.time = time; self.slack = slack; self.most = most }
+    init(time: Double = LineSteadier.usual, slack: Double = 0, most: Double = .infinity) { self.time = time; self.slack = slack; self.most = most }
 
     mutating func reset() { line = nil; pace = [] }
 
