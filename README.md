@@ -41,6 +41,10 @@ They are too large for git. The app looks for these in `ARNav/Resources/`:
 
 A ready-made download of the converted files is planned. Until then the app builds without them but has nothing to see the road with.
 
+## Licence
+
+MIT, see [LICENSE](LICENSE). The models and clips keep their own licences, listed above and in `ARNav/Resources/`.
+
 ## Thanks
 
 To [comma.ai](https://comma.ai) for openpilot and comma2k19. This project is not connected with comma.ai, Apple or Tesla.
