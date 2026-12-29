@@ -9,6 +9,8 @@ struct RoadScene {
     /// The band as wide as the car that it runs in.
     var band: [LinePoint] = []
     static let bandHalf = 0.88
+    /// How thin the band may look, as a share of the picture's height, and metres shown of it from where it gets thinner.
+    static let edgeOn = 0.008, beyond = 5.0
     /// Middle of the lane to move into, following the line.
     var lane: [LinePoint] = []
     var laneSide = 0
@@ -45,6 +47,16 @@ struct RoadScene {
         for i in path.indices {
             let d = max(4, path[i].y), upright = f * high / (d * d) * abs(path[i].ny) + f / d * abs(path[i].nx)
             path[i].half = max(0.17, min(0.5, 1.1 / max(0.01, upright)))
+        }
+        // Round a bend far ahead the road is seen edge-on, and what stands beside it hides it: there the line would be a thread
+        // across pavement and walls. The first metres show which way it goes; the rest comes into view as the car nears.
+        if let bend = path.first(where: { p in
+            let d = max(4, p.y)
+            return (f * high / (d * d) * abs(p.ny) + f / d * abs(p.nx)) * 2 * Self.bandHalf < Self.edgeOn * Double(projector.viewSize.height)
+        })?.ahead {
+            func fade(_ p: LinePoint) -> Double { p.seen * max(0, min(1, (bend + Self.beyond + 5 - p.ahead) / 5)) }
+            for i in path.indices { path[i].seen = fade(path[i]) }
+            for i in band.indices { band[i].seen = fade(band[i]) }
         }
         if path.count < 4 { path = [] }
         guard !path.isEmpty || sign != nil else { return nil }

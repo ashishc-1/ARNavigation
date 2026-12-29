@@ -156,4 +156,21 @@ final class JunctionTests: XCTestCase {
         }
         XCTAssertTrue(q.contains("way(around:60,"))
     }
+
+    /// Seen edge-on far ahead, the road round the corner is hidden by what stands beside it, so little of it is drawn.
+    func testLineDoesNotRunAcrossPavementRoundAFarCorner() throws {
+        let p = GroundProjector(viewSize: CGSize(width: 1300, height: 600), focal: 900, pose: CameraPose(height: 1.3))
+        func last(corner: Int) throws -> LinePoint {
+            var state = RenderState(car: origin, heading: 0, along: 0, pose: p.pose)
+            let points = (0..<80).map { i in i <= corner ? SIMD2(0.0, Double(i)) : SIMD2(Double(i - corner), Double(corner)) }
+            state.line = RoadLine(points: points, along: points.indices.map(Double.init))
+            state.sight = 200
+            return try XCTUnwrap(XCTUnwrap(RoadScene(state: state, projector: p)).path.last { $0.seen > 0.1 })
+        }
+        XCTAssertLessThan(try last(corner: 35).ahead, 35 + 12)
+        XCTAssertGreaterThan(try last(corner: 35).ahead, 35)
+        // Close by it is seen as a road, and it is drawn until it leaves the picture.
+        let near = try last(corner: 12)
+        XCTAssertGreaterThan(try XCTUnwrap(p.project(right: near.x, forward: near.y)).x, 1300)
+    }
 }

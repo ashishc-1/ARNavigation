@@ -174,7 +174,7 @@ struct ContentView: View {
         HStack {
             if busy {
                 VStack(alignment: .leading) {
-                    Text(Date().addingTimeInterval(engine.remainingTime), style: .time).font(.headline)
+                    Text(engine.arrival, style: .time).font(.headline)
                     Text(Format.distance(engine.remainingDistance)).font(.caption)
                 }
                 .padding(.horizontal, 14).padding(.vertical, 8)

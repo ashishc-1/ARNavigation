@@ -38,6 +38,8 @@ final class NavigationEngine: NSObject, ObservableObject, CLLocationManagerDeleg
     @Published private(set) var distanceToManeuver = 0.0
     @Published private(set) var remainingDistance = 0.0
     @Published private(set) var remainingTime = 0.0
+    /// Stays put until it is clearly off, or the minute would flip back and forth.
+    @Published private(set) var arrival = Date.distantPast
     @Published private(set) var isDemo = false
     /// The drawn road has a fixed camera, so there is nothing to align.
     @Published private(set) var canAlign = true
@@ -221,6 +223,7 @@ final class NavigationEngine: NSObject, ObservableObject, CLLocationManagerDeleg
         route = active
         spoken = []
         message = nil
+        arrival = .distantPast
         along = 0
         speed = 0
         lastAdvance = CACurrentMediaTime()
@@ -393,6 +396,8 @@ final class NavigationEngine: NSObject, ObservableObject, CLLocationManagerDeleg
         guard phase == .navigating, let route else { return }
         remainingDistance = max(0, route.path.length - along)
         remainingTime = route.expectedTime * remainingDistance / max(1, route.path.length)
+        let due = Date().addingTimeInterval(remainingTime)
+        if abs(due.timeIntervalSince(arrival)) > 45 { arrival = due }
         let next = route.nextManeuver(after: along)
         if next != maneuver { maneuver = next }
         distanceToManeuver = max(0, (next?.along ?? route.path.length) - along)
