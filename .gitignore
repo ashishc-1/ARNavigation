@@ -1,0 +1,16 @@
+.DS_Store
+xcuserdata/
+DerivedData/
+build/
+*.xcresult
+
+# Test drives, replay tools and working notes: large and tied to one machine
+bench/
+docs/
+tools/
+preview-*
+recorded-drive-preview.jpg
+
+# Too large for git: see "Models and demo drives" in the README
+*.mlpackage/
+ARNav/Resources/*.mov

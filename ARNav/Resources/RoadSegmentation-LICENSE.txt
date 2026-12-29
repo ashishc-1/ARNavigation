@@ -1,0 +1,1 @@
+RoadSegmentation.mlpackage is Apple's DETRResnet50SemanticSegmentationF16P8 from https://huggingface.co/apple/coreml-detr-semantic-segmentation, Apache License 2.0 (https://www.apache.org/licenses/LICENSE-2.0).
