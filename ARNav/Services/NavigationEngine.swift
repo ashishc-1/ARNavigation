@@ -216,9 +216,9 @@ final class NavigationEngine: NSObject, ObservableObject, CLLocationManagerDeleg
                 let found = response.routes.compactMap { ActiveRoute($0, from: rerouting ? car : nil) }
                 guard let first = found.first else { throw MKError(.directionsNotFound) }
                 if rerouting, let heading {
-                    // All of them want to turn round on the spot. A little further on there may be a better way; where there is none,
-                    // the third answer is taken as it is.
-                    guard let onward = Reroute.best(found, heading: heading) ?? (turnedDown >= 2 ? first : nil) else { turnedDown += 1; return }
+                    // All of them want to turn round on the spot. Driving on, there is soon a better way, and until then the line
+                    // follows the road. Only who has stopped, or finds nothing else for a long time, is sent back.
+                    guard let onward = Reroute.best(found, heading: heading) ?? (turnedDown >= (speed < 3 ? 2 : 8) ? first : nil) else { turnedDown += 1; return }
                     turnedDown = 0
                     begin(onward)
                 } else { begin(first) }
