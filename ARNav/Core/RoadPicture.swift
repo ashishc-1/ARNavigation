@@ -14,7 +14,7 @@ struct RoadPicture {
     /// How much each spot stands out from the road around it, as a share of the road's brightness. Row 0 is south.
     let paint: [Float], squares: [Float]
     /// How yellow each spot is: grey road is not, yellow lines, dirt, dry grass and medians are.
-    private let tint: [Float]
+    private let tint: [Float], bright: [Float]
     /// The lane of the new road, right of the map's line at the corner, and how much it slants off the map's way.
     /// `known` when the map leaves no doubt where it is.
     /// `more` lanes lie beyond it, further into the road.
@@ -37,17 +37,27 @@ struct RoadPicture {
         paint = Self.stripes(bright, width: n, height: n)
         squares = paint.map { $0 * $0 }
         self.tint = tint
+        self.bright = bright
         lane = Lane(right: RouteCorner.usualShift(corner.angle))
     }
 
-    /// Metres from the left edge of a road to the middle of its leftmost lane.
+    /// Metres from the edge of a road to the middle of the lane beside it.
     static let halfLane = 1.9
 
     /// The left edge of a road: in America always a yellow line, a kerb with a median behind it, or dirt, all yellower than the
     /// road. A map's own line can lie metres beside the real lanes; this edge does not. `lane` is where the map has the leftmost
     /// lane, one spot a metre. Returns how far right of it the edge lies halfway along (so mostly less than 0), and how much
     /// further right with every metre.
-    func leftEdge(along lane: [(at: SIMD2<Double>, right: SIMD2<Double>)]) -> (right: Double, slant: Double)? {
+    func leftEdge(along lane: [(at: SIMD2<Double>, right: SIMD2<Double>)]) -> (right: Double, slant: Double)? { edge(along: lane, side: -1) }
+
+    /// The right edge of a road, `lane` being the map's rightmost lane. Trees hang over this side, and cars park along it, so only
+    /// an edge that is clear and looks the same all along counts: a kerb, a verge, or the paint of a bicycle lane.
+    func rightEdge(along lane: [(at: SIMD2<Double>, right: SIMD2<Double>)]) -> (right: Double, slant: Double)? {
+        edge(along: lane.map { ($0.at, -$0.right) }, side: 1).map { (-$0.right, -$0.slant) }
+    }
+
+    /// Seen from the lane, the edge lies on its left; for a right edge everything is turned round.
+    private func edge(along lane: [(at: SIMD2<Double>, right: SIMD2<Double>)], side: Int) -> (right: Double, slant: Double)? {
         guard lane.count >= 16 else { return nil }
         let step = Self.step, reach = 50, wide = 2 * reach + 1, middle = Double(lane.count) / 2
         // Colours across the road for every metre of it, summed up from the left for quick means.
@@ -60,7 +70,7 @@ struct RoadPicture {
         func mean(_ i: Int, _ a: Int, _ b: Int) -> Float { (sums[i * (wide + 1) + b] - sums[i * (wide + 1) + a]) / Float(b - a) }
         // For every place the slant at which just outside is clearest yellower than just inside.
         var best: [Int: (value: Float, slant: Double, step: Float)] = [:]
-        for t in -6...6 { for k in -32...3 {
+        for t in -6...6 { for k in (side < 0 ? -32 : -36)...3 {
             let slant = Double(t) * 0.02
             var sum: Float = 0, whole: Float = 0, hits = 0
             for i in lane.indices {
@@ -79,7 +89,20 @@ struct RoadPicture {
         // Of several, the one nearest to where the map would have it; a clear one counts more.
         let peaks = best.filter { k, b in !best.contains { abs($0.key - k) < 5 && $0.value.value > b.value } }
         func cost(_ k: Int, _ v: Float) -> Double { abs(Double(k) * step + Self.halfLane) - 0.12 * Double(min(v, 10)) }
-        guard let peak = peaks.min(by: { cost($0.key, $0.value.value) < cost($1.key, $1.value.value) }) else { return nil }
+        /// How much the brightness just outside varies along the road, as a share of it: little beside a kerb, a lot under trees.
+        func uneven(_ k: Int, _ slant: Double) -> Double {
+            let tones = lane.indices.map { i -> Double in
+                let e = Double(k) * step + slant * (Double(i) - middle)
+                return (1...5).reduce(0) { sum, d in
+                    let p = lane[i].at + lane[i].right * (e - Double(d) * step), c = Int((p.x + half) / step), r = Int((p.y + half) / step)
+                    return sum + (c >= 0 && r >= 0 && c < count && r < count ? Double(bright[r * count + c]) : 0) / 5
+                }
+            }
+            let mean = tones.reduce(0, +) / Double(tones.count)
+            return (tones.reduce(0) { $0 + ($1 - mean) * ($1 - mean) } / Double(tones.count)).squareRoot() / max(1, mean)
+        }
+        let clear = side < 0 ? peaks : peaks.filter { $0.value.value > 7.5 && abs($0.value.slant) < 0.11 && uneven($0.key, $0.value.slant) < 0.12 }
+        guard let peak = side < 0 ? clear.min(by: { cost($0.key, $0.value.value) < cost($1.key, $1.value.value) }) : clear.max(by: { $0.value.value < $1.value.value }) else { return nil }
         // Beside dirt or grass many places in a row look clear enough. The edge is where the step in colour is whole.
         func around(_ side: Int) -> [Int] { Array(sequence(first: peak.key) { $0 + side }.prefix { abs($0 - peak.key) <= 12 && best[$0]?.value ?? 0 > peak.value.value * 0.9 }) }
         let near = Set(around(-1) + around(1)), most = near.compactMap { best[$0]?.step }.max() ?? 0
@@ -117,7 +140,7 @@ struct PicturePlace {
     /// Headings tried, radians beside the one the compass gives.
     private static let turns = [-0.03, 0, 0.03]
     /// Metres GPS is usually off, each way, with the map's help.
-    private static let gps = 3.5
+    static let gps = 3.5
     private static let reach = 50, wide = 2 * reach + 1
     /// Metres of road put together, and metres after which old evidence has mostly faded: the odometer drifts.
     private static let kept = 12.0, memory = 60.0
@@ -132,6 +155,10 @@ struct PicturePlace {
     private(set) var car: SIMD2<Double>, turn: Double, sure = 0.0
     /// The middle of all places it may be, and how far they spread across the new road: what the turn's end depends on.
     private(set) var middle: SIMD2<Double>, spread = 99.0
+    /// The same for every direction: how the places spread east and north.
+    private(set) var spreads = simd_double2x2(diagonal: SIMD2(repeating: 99 * 99))
+    /// How sure `guess` is, as one over the square of its error, east and north.
+    private var hold = simd_double2x2(diagonal: SIMD2(repeating: 1 / (gps * gps)))
     /// How many looks in a row have found it equally far from the new road.
     private(set) var agreed = 0
     /// GPS is part of the guess, so the middle is worth more than GPS alone long before the place is certain.
@@ -150,7 +177,8 @@ struct PicturePlace {
     }
 
     /// Follows the car to `here`, the odometer's place. `guess` is where GPS and the map have it by now.
-    mutating func move(to here: SIMD2<Double>, guess: SIMD2<Double>, turn now: Double) {
+    mutating func move(to here: SIMD2<Double>, guess: SIMD2<Double>, sure hold: simd_double2x2? = nil, turn now: Double) {
+        if let hold { self.hold = hold }
         let step = here - last
         last = here
         driven += simd_length(step)
@@ -266,18 +294,21 @@ struct PicturePlace {
         func spot(_ k: Int, _ i: Int) -> SIMD2<Double> { base[k] + SIMD2(Double(i % w - Self.reach), Double(i / w - Self.reach)) * RoadPicture.step }
         var whole = score, top: (v: Float, k: Int, i: Int) = (-.infinity, 0, 0)
         for k in Self.turns.indices { for i in whole[k].indices {
-            whole[k][i] -= Float(simd_length_squared(spot(k, i) - guess) / (2 * Self.gps * Self.gps) + pow(Self.turns[k] / 0.03, 2) / 2)
+            let d = spot(k, i) - guess
+            whole[k][i] -= Float(simd_dot(d, hold * d) / 2 + pow(Self.turns[k] / 0.03, 2) / 2)
             if whole[k][i] > top.v { top = (whole[k][i], k, i) }
         } }
         // The middle of what lies within a metre of the best place, and its share of everything.
         let at = spot(top.k, top.i)
-        var near = 0.0, all = 0.0, sum = SIMD2<Double>.zero, way = 0.0, whole1 = SIMD2<Double>.zero, side2 = 0.0
+        var near = 0.0, all = 0.0, sum = SIMD2<Double>.zero, way = 0.0, whole1 = SIMD2<Double>.zero, side2 = 0.0, square = simd_double2x2(0)
         let b = picture.corner.exit * .pi / 180, across = SIMD2(cos(b), -sin(b))
         for k in Self.turns.indices { for i in whole[k].indices where whole[k][i] > top.v - 12 {
             let p = exp(Double(whole[k][i] - top.v)), q = spot(k, i)
             all += p
             whole1 += q * p
             side2 += pow(simd_dot(q - at, across), 2) * p
+            let d = q - at
+            square += simd_double2x2(d * d.x, d * d.y) * p
             if simd_length(q - at) < 1 { near += p; sum += q * p; way += Self.turns[k] * p }
         } }
         car = sum / near
@@ -287,6 +318,8 @@ struct PicturePlace {
         agreed = abs(simd_dot(whole1 / all - middle, across)) < 1 ? agreed + 1 : 0
         middle = whole1 / all
         spread = max(0, side2 / all - pow(simd_dot(middle - at, across), 2)).squareRoot()
+        let m = middle - at
+        spreads = square * (1 / all) - simd_double2x2(m * m.x, m * m.y)
     }
 
     /// A spot of the picture, metres east and north of its middle, in the odometer's frame.

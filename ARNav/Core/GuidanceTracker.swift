@@ -98,12 +98,20 @@ struct GuidanceTracker {
     /// What the picture said over the last seconds, to hold against a GPS speed that comes late.
     private var paces: [(time: Double, pace: Double)] = []
     private(set) var onRoute = true
+    /// Set when the driver has passed the turn or left the route another way. From then on nothing of the old route counts: the
+    /// line follows the road the car is on, until there is a new route.
+    private(set) var isLost = false
+    /// Since when the turn ahead cannot be made any more.
+    private var hopelessSince: Double?
+    /// The hardest anyone brakes for a turn they mean to take, and pulls to the side in it, m/s². In 19 real turns nobody
+    /// ever needed more than half of it.
+    private static let brake = 4.5, grip = 4.5
     private(set) var heading = HeadingFilter()
     private var fixAlong = 0.0
     private var fixTime = 0.0
     private var fixGone = 0.0
     private var clock = 0.0
-    private var position: CLLocationCoordinate2D?
+    private(set) var position: CLLocationCoordinate2D?
     private var bias = (east: 0.0, north: 0.0)
     /// The car in the map's own frame.
     private var placed: CLLocationCoordinate2D?
@@ -165,9 +173,9 @@ struct GuidanceTracker {
     }
 
     /// Puts the lane each turn ends in where the photo shows it, and tells the photo. A left turn ends in the leftmost lane, and
-    /// that lies beside the left edge of the road, wherever the map's line runs.
+    /// that lies beside the left edge of the road, wherever the map's line runs; a right turn beside the right edge.
     private mutating func matchLanes() {
-        for i in exits.indices where !exits[i].looked && exits[i].corner.angle < 0 && !exits[i].corner.around {
+        for i in exits.indices where !exits[i].looked && !exits[i].corner.around {
             guard let picture = pictures.first(where: { $0.corner == exits[i].corner }) else { continue }
             exits[i].looked = true
             let c = exits[i].corner, way = exits[i].bend ?? laneSpots(c, exits[i].lane)
@@ -178,9 +186,10 @@ struct GuidanceTracker {
                 return (way[k], SIMD2(d.y, -d.x) / n)
             }
             let part = Array(spots[min(from, spots.count)..<min(spots.count, from + (exits[i].bend == nil ? 28 : 38))])
-            guard let edge = picture.leftEdge(along: part) else { continue }
+            let left = c.angle < 0
+            guard let edge = left ? picture.leftEdge(along: part) : picture.rightEdge(along: part) else { continue }
             let half = Double(part.count) / 2
-            func shift(_ k: Double) -> Double { edge.right + RoadPicture.halfLane + edge.slant * (k - half) }
+            func shift(_ k: Double) -> Double { edge.right + (left ? RoadPicture.halfLane : -RoadPicture.halfLane) + edge.slant * (k - half) }
             if let bend = exits[i].bend {
                 // Over to that lane by the time the ramp is reached.
                 exits[i].bend = bend.indices.map { k in
@@ -212,6 +221,9 @@ struct GuidanceTracker {
     }
     /// The car on the picture of the junction ahead, and metres driven at the last look at its paint.
     private var onPicture: PicturePlace?
+    /// How far off GPS was when a photo last showed it, metres east and north, how sure that is, and when: as read off by now, and
+    /// as it was known before the photo in use.
+    private var learnt: (off: SIMD2<Double>, spreads: simd_double2x2, time: Double)?, known: (off: SIMD2<Double>, spreads: simd_double2x2, time: Double)?
     private var laidAt = -Double.infinity
     /// Paint waiting to be laid on the picture, and whether some is being laid right now.
     private var fresh: (place: PicturePlace, spots: [PicturePlace.Spot])?
@@ -319,7 +331,7 @@ struct GuidanceTracker {
         if n == 0 { guard let l = lanes.layout, l.left + l.right > 0 || l.leftBarred || l.rightBarred else { return nil } }
         return a
     }
-    var maneuver: Maneuver? { route?.nextManeuver(after: along) }
+    var maneuver: Maneuver? { isLost ? nil : route?.nextManeuver(after: along) }
 
     mutating func begin(_ active: ActiveRoute, at time: Double) {
         route = active
@@ -332,6 +344,10 @@ struct GuidanceTracker {
         startedAt = time
         strayFixes = 0
         onRoute = true
+        // With a new route on the way, what the camera has seen of the road stays true.
+        let going = isLost
+        isLost = false
+        hopelessSince = nil
         placed = nil
         corners = active.maneuvers.filter { $0.kind != .arrive }.compactMap { RouteCorner(active.path, at: $0.along, side: $0.kind.told) }
         corner = nil
@@ -344,6 +360,13 @@ struct GuidanceTracker {
         onPicture = nil
         fresh = nil
         laying = false
+        finish = Self.finish(of: active.path, after: active.maneuvers.filter { $0.kind != .arrive }.last?.along ?? 0)
+        planner.reset()
+        turnedAt = -.infinity
+        entered = nil
+        signed = nil
+        sign.reset()
+        if going { return }
         sight = .infinity
         steadier.reset()
         band.reset()
@@ -359,20 +382,14 @@ struct GuidanceTracker {
         signals.reset()
         stops.reset()
         stopAt = nil
-        entered = nil
-        signed = nil
         leadAt = nil
-        turnedAt = -.infinity
         hold = Eased(0)
         bar = Eased(0)
         shorterSince = nil
-        sign.reset()
         scene.reset()
         queue = nil
         leadWas = nil
         leadPace = .infinity
-        finish = Self.finish(of: active.path, after: active.maneuvers.filter { $0.kind != .arrive }.last?.along ?? 0)
-        planner.reset()
     }
 
     mutating func end() { route = nil; planner.reset() }
@@ -416,18 +433,21 @@ struct GuidanceTracker {
             heading.correct(course: fix.course, gain: heading.heading == nil || !headingSure ? 0.35 : 0.35 * min(1, max(0.08, (speed - 2) / 5)) * (abs(turnRate) > 0.12 ? 0.3 : 1))
             if speed > 6 { headingSure = true }
         }
+        if isLost { straightOn(); return true }
         guard let path = route?.path,
               let match = path.nearest(to: fix.coordinate, within: (along - 80)...(along + 400), heading: fix.course >= 0 && speed > 2.5 ? fix.course : nil) else { return false }
         let limit = max(30, fix.horizontalAccuracy * 1.5)
         let wrongWay = fix.course >= 0 && speed > 5 && abs(Geo.wrap180(fix.course - path.bearing(at: match.along))) > 120
-        if match.lateral <= limit, !wrongWay {
+        // Turned off where the route goes straight on: no need to wait until that is far away.
+        let turnedOff = corner == nil && fix.course >= 0 && speed > 4 && match.lateral > 12 && abs(Geo.wrap180(fix.course - path.bearing(at: match.along))) > 50
+        if match.lateral <= limit, !wrongWay, !turnedOff {
             strayFixes = 0
             onRoute = true
             fixAlong = match.along
             return false
         }
         strayFixes += 1
-        if strayFixes >= 3 { onRoute = false; return true }
+        if strayFixes >= 3 { letGo(); return true }
         return false
     }
 
@@ -515,14 +535,20 @@ struct GuidanceTracker {
 
     /// Keeps the car's place on the picture of the junction ahead, and hands out the paint in view to be laid on it.
     private mutating func findOnPicture(_ r: RoadReading) {
-        guard let next = corner ?? corners.first(where: { $0.at > along - 4 }), let picture = pictures.first(where: { $0.corner == next }),
-              let at = onPicture(next) else { onPicture = nil; return }
-        guard max(abs(at.car.x), abs(at.car.y)) < picture.half - 12 else { onPicture = nil; return }
+        func inside(_ c: RouteCorner?) -> (picture: RoadPicture, at: (car: SIMD2<Double>, sure: simd_double2x2, turn: Double))? {
+            guard let c, let picture = pictures.first(where: { $0.corner == c }), let at = onPicture(c), max(abs(at.car.x), abs(at.car.y)) < picture.half - 12 else { return nil }
+            return (picture, at)
+        }
+        // Until the next junction's photo begins, the last one still shows how far off GPS is.
+        guard let (picture, at) = inside(corner ?? corners.first { $0.at > along - 4 }) ?? inside(corner == nil ? behind : nil) else { onPicture = nil; return }
+        let next = picture.corner
         if onPicture?.picture.corner != next {
+            // What one photo showed counts for the next, but not as proof of itself.
+            known = learnt
             onPicture = PicturePlace(picture, car: at.car, turn: at.turn, here: odometer.here)
             laidAt = -.infinity
         }
-        onPicture?.move(to: odometer.here, guess: at.car, turn: at.turn)
+        onPicture?.move(to: odometer.here, guess: at.car, sure: at.sure, turn: at.turn)
         let seen = odometer.frame(at: r.time)
         guard !laying, seen.gone - laidAt > 1.5, !r.paint.isEmpty, let place = onPicture else { return }
         laidAt = seen.gone
@@ -531,11 +557,32 @@ struct GuidanceTracker {
         })
     }
 
-    /// Where GPS and the map have the car, metres east and north of a corner, and what turns the odometer's frame to north.
-    private func onPicture(_ c: RouteCorner) -> (car: SIMD2<Double>, turn: Double)? {
-        guard let car = placed, let h = direction else { return nil }
-        let o = Geo.offset(from: c.exitPoint, to: car)
-        return (SIMD2(o.east, o.north), h * .pi / 180 - odometer.facing)
+    /// Where GPS and the map have the car, metres east and north of a corner, how sure that is, and what turns the odometer's
+    /// frame to north.
+    private func onPicture(_ c: RouteCorner) -> (car: SIMD2<Double>, sure: simd_double2x2, turn: Double)? {
+        guard let best = bestPlace, let h = direction else { return nil }
+        let o = Geo.offset(from: c.exitPoint, to: best.at)
+        return (SIMD2(o.east, o.north), best.sure, h * .pi / 180 - odometer.facing)
+    }
+
+    /// The likeliest place of the car without the photo of the junction ahead, and one over its squared error, east and north. What
+    /// GPS is off changes slowly: 20 seconds and a turn after a photo has shown it, GPS put right by it is off half as much.
+    private var bestPlace: (at: CLLocationCoordinate2D, sure: simd_double2x2)? {
+        guard let car = placed else { return nil }
+        let plain = simd_double2x2(diagonal: SIMD2(repeating: 1 / (PicturePlace.gps * PicturePlace.gps)))
+        guard let k = known, let gps = position else { return (car, plain) }
+        let better = (k.spreads + simd_double2x2(diagonal: SIMD2(repeating: 0.16 + 0.03 * max(0, clock - k.time)))).inverse
+        let there = Geo.offset(from: car, to: gps), both = plain + better, move = both.inverse * (better * (SIMD2(there.east, there.north) + k.off))
+        return (Geo.coordinate(from: car, east: move.x, north: move.y), both)
+    }
+
+    /// Reads off the photo how far off GPS is.
+    private mutating func learn(from p: PicturePlace) {
+        guard let gps = position, p.agreed >= 3 else { return }
+        let o = Geo.offset(from: p.picture.corner.exitPoint, to: gps), off = p.middle - SIMD2(o.east, o.north)
+        // So far off GPS hardly ever is: then it is the photo that was read wrong.
+        guard simd_length(off) < 12 else { return }
+        learnt = (off, p.spreads, clock)
     }
 
     /// Hands out paint to lay on the picture. That takes some milliseconds, so it is done on the side and given back.
@@ -551,8 +598,9 @@ struct GuidanceTracker {
         laying = false
         guard onPicture?.picture.corner == place.picture.corner, let at = onPicture(place.picture.corner) else { return }
         var p = place
-        p.move(to: odometer.here, guess: at.car, turn: at.turn)
+        p.move(to: odometer.here, guess: at.car, sure: at.sure, turn: at.turn)
         onPicture = p
+        learn(from: p)
     }
 
     // MARK: The driving model
@@ -842,7 +890,7 @@ struct GuidanceTracker {
     mutating func advance(to time: Double) {
         let dt = min(0.5, max(0, time - clock))
         clock = max(clock, time)
-        guard let path = route?.path, dt > 0 else { return }
+        guard var path = route?.path, dt > 0 else { return }
         settlePace(dt)
         if case let now = coming, now != asked { asked = now; askedAt = clock }
         let predicted = fixAlong + min(2 * max(speed, pace), max(0, odometer.gone - fixGone)) + pace * dt
@@ -850,6 +898,7 @@ struct GuidanceTracker {
         let error = predicted - along
         along += abs(error) > 50 ? error : error * (1 - exp(-dt / 0.5))
         followCorner(path, dt)
+        if isLost, let now = route?.path { path = now }
         followNewRoad(dt)
         along = max(0, min(path.length, along))
         if let g = position, let h = direction {
@@ -894,6 +943,8 @@ struct GuidanceTracker {
         placed = p
     }
 
+    /// Which way the car is going, degrees from north.
+    var travelling: Double? { direction }
     private var direction: Double? { heading.heading.map { Geo.wrap360($0 + headingBias) } }
     // MARK: Corners
 
@@ -917,6 +968,11 @@ struct GuidanceTracker {
         // Distance past the start of the new road, measured along it.
         let o = Geo.offset(from: c.exitPoint, to: here), a = c.exit * .pi / 180
         let past = o.east * sin(a) + o.north * cos(a) + 4, aside = o.east * cos(a) - o.north * sin(a)
+        // A turn that is not taken is over. Looking for it further on would have the line steer into front gardens.
+        if pace > 2, cannotMake(c, done: done, heading: h, past: past) {
+            if clock - (hopelessSince ?? clock) > 0.25 { letGo(); return }
+            hopelessSince = hopelessSince ?? clock
+        } else { hopelessSince = nil }
         if abs(Geo.wrap180(c.exit - h)) < 13 || done > 1 || (done > 0.6 && past > 22) {
             // Round the corner: pick the route up again on the new road.
             along = max(along, min(path.length, c.end + max(0, past)))
@@ -938,6 +994,57 @@ struct GuidanceTracker {
             let felt = tan(left / 2) / (bend * side), error = max(-6, min(6, felt - curve.ahead))
             newRoad?.place(-side * error * sin(left), sigma: 2, share: dt / 0.35)
         }
+    }
+
+    /// Whether the driver is past the turn, too fast to brake for it, or has turned the other way.
+    private func cannotMake(_ c: RouteCorner, done: Double, heading h: Double, past: Double) -> Bool {
+        if done * abs(c.angle) < -35 { return true }
+        guard done < 0.15 else { return false }
+        // The way back runs beside the old road, so there is no crossing to measure to.
+        if c.around { return past < -14 }
+        guard let road = newRoadHere(), abs(road.way.x) > 0.3 else { return false }
+        // Metres straight on to the lane the turn ends in. GPS may have them wrong by a few.
+        let ahead = road.point.y - road.point.x * road.way.y / road.way.x
+        if ahead < -4 { return true }
+        // Braking evenly up to the bend, and through it at the speed the tyres are good for.
+        let half = tan(min(abs(c.left(from: h)), 130) * .pi / 360)
+        return !stride(from: min(2, pace), through: pace, by: 0.5).contains { v in
+            let room = ahead + 2 - v * v / Self.grip * half
+            return room > 0.5 && (pace * pace - v * v) / (2 * room) < Self.brake
+        }
+    }
+
+    private mutating func letGo() {
+        isLost = true
+        onRoute = false
+        hopelessSince = nil
+        corner = nil
+        behind = nil
+        corners = []
+        newRoad = nil
+        furtherIn = 0
+        exits = []
+        pictures = []
+        onPicture = nil
+        sign.reset()
+        planner.reset()
+        straightOn()
+    }
+
+    /// In place of the route: straight on from the car. It only gives the line a way to begin with; the road's bends come from the camera.
+    private mutating func straightOn() {
+        guard let h = direction, let p = position ?? placed else { return }
+        let a = h * .pi / 180
+        func at(_ d: Double) -> CLLocationCoordinate2D { Geo.coordinate(from: p, east: d * sin(a), north: d * cos(a)) }
+        guard let on = ActiveRoute(steps: [([at(-20), at(1500)], "")], expectedTime: 0) else { return }
+        route = on
+        along = 20
+        fixAlong = 20
+        fixTime = clock
+        fixGone = odometer.gone
+        placed = p
+        bias = (0, 0)
+        finish = on.path.length
     }
 
     private mutating func finishCorner() {
@@ -965,7 +1072,7 @@ struct GuidanceTracker {
         // Further into the road is to the left after a right turn, and to the right after a left turn.
         let further = Double(furtherIn) * LaneMap.laneWidth * (c.angle < 0 ? 1 : -1)
         if laneIsKnown(c), let road = onPicture?.road { return (road.point + SIMD2(cos(road.way), -sin(road.way)) * further, road.way) }
-        guard let car = placed else { return nil }
+        guard let car = bestPlace?.at else { return nil }
         let lane = exits.first { $0.corner == c }?.lane ?? .init(right: RouteCorner.usualShift(c.angle))
         let a = h * .pi / 180, b = (c.exit - h) * .pi / 180, o = Geo.offset(from: car, to: c.exitPoint)
         let p = SIMD2(o.east * cos(a) - o.north * sin(a), o.east * sin(a) + o.north * cos(a)) + SIMD2(cos(b), -sin(b)) * (lane.right + (exit(c) == nil ? 0 : further))
@@ -1278,7 +1385,7 @@ struct GuidanceTracker {
     /// Onto a ramp or slip lane, which the map draws as a bending road of its own: straight on to where it begins, or from
     /// wherever on it the car is, and then along it. Nil where there is none, or the car has not taken it.
     private func rampWay(_ c: RouteCorner, heading h: Double, first: Double) -> (points: [SIMD2<Double>], aside: [Int: Double], to: Double?)? {
-        guard let bend = exits.first(where: { $0.corner == c })?.bend, let path = route?.path, let car = placed else { return nil }
+        guard let bend = exits.first(where: { $0.corner == c })?.bend, let path = route?.path, let car = bestPlace?.at else { return nil }
         let a = h * .pi / 180, o = Geo.offset(from: car, to: c.exitPoint), known = laneIsKnown(c)
         let q = bend.map { p -> SIMD2<Double> in
             if known, let on = onPicture { return odometer.frame.view(on.ground(p)) }
@@ -1443,9 +1550,9 @@ struct GuidanceTracker {
     }
 
     func state(pose: CameraPose) -> RenderState? {
-        if let route, onRoute {
+        if let route, onRoute || isLost {
             var state = RenderState(car: placed ?? route.path.smoothed(at: along), heading: direction ?? route.path.bearing(at: along),
-                               along: along, path: route.path, maneuver: maneuver, pose: pose,
+                               along: along, path: isLost ? nil : route.path, maneuver: maneuver, pose: pose,
                                profile: profile, lanes: lanes.layout, advice: advice, speed: speed,
                                line: settled ? drivenLine : nil, band: settled ? band.line : nil, sight: min(odometer.gone + reachShown, odometer.gone + max(0, finish - along)), light: signalNow, stop: stopAt,
                                stopFace: remainder(stopFace - odometer.facing, 2 * .pi),

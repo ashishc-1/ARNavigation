@@ -69,6 +69,8 @@ final class NavigationEngine: NSObject, ObservableObject, CLLocationManagerDeleg
     private var lastAdvance = 0.0
     private var requestID = 0
     private var lastReroute = 0.0
+    /// Answers in a row that only wanted to turn the car round.
+    private var turnedDown = 0
     private var spoken: Set<String> = []
 
     override init() {
@@ -202,14 +204,24 @@ final class NavigationEngine: NSObject, ObservableObject, CLLocationManagerDeleg
         request.destination = target.mapItem
         request.transportType = .automobile
         request.departureDate = Date()
+        let car = tracker.position ?? from, heading = tracker.travelling
+        if rerouting, let heading {
+            request.source = MKMapItem(placemark: MKPlacemark(coordinate: Reroute.start(from: car, heading: heading, speed: speed)))
+            request.requestsAlternateRoutes = true
+        }
         Task {
             do {
                 let response = try await MKDirections(request: request).calculate()
                 guard id == requestID else { return }
-                guard let first = response.routes.first, let active = ActiveRoute(first) else {
-                    throw MKError(.directionsNotFound)
-                }
-                begin(active)
+                let found = response.routes.compactMap { ActiveRoute($0, from: rerouting ? car : nil) }
+                guard let first = found.first else { throw MKError(.directionsNotFound) }
+                if rerouting, let heading {
+                    // All of them want to turn round on the spot. A little further on there may be a better way; where there is none,
+                    // the third answer is taken as it is.
+                    guard let onward = Reroute.best(found, heading: heading) ?? (turnedDown >= 2 ? first : nil) else { turnedDown += 1; return }
+                    turnedDown = 0
+                    begin(onward)
+                } else { begin(first) }
                 ready()
             } catch {
                 guard id == requestID else { return }
@@ -367,7 +379,7 @@ final class NavigationEngine: NSObject, ObservableObject, CLLocationManagerDeleg
     }
 
     private func reroute(from c: CLLocationCoordinate2D) {
-        guard let destination, CACurrentMediaTime() - lastReroute > 8 else { return }
+        guard let destination, CACurrentMediaTime() - lastReroute > 5 else { return }
         lastReroute = CACurrentMediaTime()
         load(from: c, to: destination, rerouting: true)
     }
@@ -394,6 +406,12 @@ final class NavigationEngine: NSObject, ObservableObject, CLLocationManagerDeleg
     private func updateGuidance() {
         advance()
         guard phase == .navigating, let route else { return }
+        if !simulated, tracker.isLost {
+            // Nothing of the old route is true any more, and an old arrow must not stay up.
+            if maneuver != nil { maneuver = nil }
+            if message == nil { message = "Rerouting…" }
+            return
+        }
         remainingDistance = max(0, route.path.length - along)
         remainingTime = route.expectedTime * remainingDistance / max(1, route.path.length)
         let due = Date().addingTimeInterval(remainingTime)

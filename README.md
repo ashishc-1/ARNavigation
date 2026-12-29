@@ -18,7 +18,7 @@ All thinking is done on the device. For planning turns the app downloads facts a
 | `LaneMap` | how many lanes the roads at a junction have, which of them turn, and so which one a turn ends in |
 | `RoadPicture` | where the car is, to about half a metre: the paint the camera sees is matched with an aerial photo of the junction |
 | `GuidanceTracker` | puts it together: the model drives on open road; before a turn the route decides until the model takes the turn itself |
-| `RoadRenderer` (Metal) | lays the band, the line and the turn arrows on the road, lit by the video |
+| `RoadRenderer` (Metal) | lays the band and the turn arrows on the road, lit by the video |
 
 ### Planning a turn before getting there
 

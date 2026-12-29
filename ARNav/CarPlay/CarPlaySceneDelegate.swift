@@ -180,7 +180,8 @@ final class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegat
     }
 
     private func show(_ maneuver: Maneuver?) {
-        guard let session, let maneuver else { return }
+        guard let session else { return }
+        guard let maneuver else { session.upcomingManeuvers = []; current = nil; return }
         let m = CPManeuver()
         m.instructionVariants = [maneuver.instruction, maneuver.signText]
         let sign = UIImage(systemName: maneuver.sign.name, withConfiguration: UIImage.SymbolConfiguration(pointSize: 40, weight: .bold))?

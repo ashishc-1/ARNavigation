@@ -99,11 +99,11 @@ fragment float4 roadFragment(Varying in [[stage_in]], constant Uniforms &u [[buf
         s.y *= sign ? 0.0 : 1.0;
         float hide = max(smoothstep(0.25, 0.75, max(s.x * car, s.y) / 6), smoothstep(0.35, 0.65, cars.sample(smooth, hoodAt).a));
         // Right in front of the car a single look is not believed: there the tracked vehicles alone end the line.
-        if (in.mode == 0 || in.mode == 5) { hide *= smoothstep(8.0, 10.0, in.info.z); }
+        if (in.mode == 5) { hide *= smoothstep(8.0, 10.0, in.info.z); }
         visible = 1 - hide;
     }
     // Behind the car ahead: its outline comes from the driving model and is always up to date.
-    if ((in.mode == 0 || in.mode == 3 || in.mode == 5) && u.params.w > 0.5) {
+    if ((in.mode == 3 || in.mode == 5) && u.params.w > 0.5) {
         float2 at = in.clip.xy / u.screen.zw, size = u.lead.zw - u.lead.xy, rim = max(size * 0.05, 1.5 / u.screen.zw);
         float2 in1 = smoothstep(u.lead.xy - rim, u.lead.xy + rim, at) * (1 - smoothstep(u.lead.zw - rim, u.lead.zw + rim, at));
         visible *= 1 - in1.x * in1.y * smoothstep(0.2, 1.0, in.normal.y - u.params.w);
@@ -176,66 +176,6 @@ fragment float4 roadFragment(Varying in [[stage_in]], constant Uniforms &u [[buf
         a = side * along * (0.34 + 0.22 * rim) * mix(1.0, 0.4, later);
         color = lit(clamp(min(0.26 + 0.55 * around, 0.56) + 0.8 * (here - around) + 0.10 * rim, 0.05, 0.75)) * a;
         return float4(color, a) * visible;
-    }
-    if (in.mode == 0) { // the line: blue light lying on the road
-        float lat = in.info.x, mpx = max(fwidth(lat), 1e-4);
-        // It begins on the road beyond the hood and ends before whatever hides it, both times rounded and dissolving, so
-        // nothing ever cuts it straight across. The start keeps its full width, rounded only as much as a painted line
-        // would be, and comes in softly: narrowing toward the car it would look like something hovering. The far end
-        // narrows to a point, the way everything on a road does.
-        float from = saturate((ahead - u.tip.z) / u.tip.w), to = saturate((u.tip.x - ahead) / u.tip.y);
-        float ends = sqrt(1 - (1 - from) * (1 - from)) * sqrt(1 - (1 - to) * (1 - to));
-        float H = hw * ends, across = abs(lat) / max(H, 1e-4);
-        // Soft sides, a third of the half width and never sharper than the picture itself.
-        float body = 1 - smoothstep(-max(0.34 * H / mpx, 1.5), 0.5, (abs(lat) - H) / mpx);
-        float sure = in.alpha * in.alpha * (3 - 2 * in.alpha);
-        float along = smoothstep(0.0, 1.4, ahead - u.tip.z) * smoothstep(0.0, 1.0, (u.tip.x - ahead) / u.tip.y) * sure
-                    * (1 - smoothstep(range * 0.55, range, ahead)) * smoothstep(0.2, 0.6, hw / mpx);
-        // With hardly any road between the hood and the car ahead there is no room for a line: none, instead of a blot.
-        along *= smoothstep(1.5, 2.1, u.tip.x - u.tip.z);
-        // The picture under the line, and how bright the road is around it.
-        float here = 0.22, around = 0.22;
-        if (u.scene.x > 0.5) {
-            here = dot(picture(luma, chroma, view, u.scene.y), float3(0.299, 0.587, 0.114));
-            float2 t = 0.5 / float2(32, 24);
-            around = light.sample(smooth, view + t).r + light.sample(smooth, view - t).r
-                   + light.sample(smooth, view + float2(t.x, -t.y)).r + light.sample(smooth, view + float2(-t.x, t.y)).r;
-            around = max(0.0, 1.164 * (around * 0.25 - 0.0627));
-        }
-        // Beyond a red or yellow light the way on is only hinted at.
-        float later = in.info.w * hold;
-        // As bright as suits the light it lies in: clearly brighter than a dark road, bluer rather than brighter on a pale one.
-        // What the road shows at this spot (paint, cracks, shade, grain) stays in it, and its middle is brighter.
-        float middle = 0.10 * exp(-across * across * 4.0) + 0.11 * exp(-across * across * 16.0);
-        float y = clamp(min(0.30 + 0.55 * around, 0.60) + 0.9 * (here - around) + middle * (1 - later), 0.05, 0.78);
-        a = body * 0.90 * along * mix(1.0, 0.45, later);
-        color = lit(y) * a;
-        // A little of the light spills onto the asphalt beside it, most where it is dark.
-        float spill = exp(-max(0.0, abs(lat) - H * 0.7) / 0.14) * (1 - body) * along * ends * (1 - later);
-        color += float3(0.12, 0.45, 1.0) * spill * (0.03 + 0.22 * (1 - around) * (1 - around)) * clamp(here / max(around, 0.03), 0.5, 2.0);
-        return float4(color, a) * visible;
-    } else { // the lane to move into, with arrows painted flat on the road
-        float side = in.info.w < 0 ? -1.0 : 1.0, cue = abs(in.info.w);
-        float across = in.info.x * side; // metres toward the outside of the move
-        // Arrows painted flat on the road, stretched along it the way real lane markings are. Each drifts across the
-        // lane, appearing from nothing at one side and gone before it starts over, one row after the other.
-        float line = in.info.y / 13.0, row = fract(line) * 13.0 - 6.5, wide = px * hw;
-        float beat = fract(time * 0.55 - floor(line) * 0.3);
-        float u = across - (beat - 0.5) * 1.5; // 0 at the middle of the arrow, positive toward its tip
-        float inHead = smoothstep(-0.02, 0.06 + wide, u + 0.05) * smoothstep(-0.02, 0.10 + py, (1.0 - u) * 2.76 - abs(row));
-        float inShaft = smoothstep(-0.02, 0.06 + wide, u + 0.95) * (1 - smoothstep(0.0, 0.04 + wide, u)) * smoothstep(-0.02, 0.08 + py, 0.95 - abs(row));
-        float mark = max(inHead, inShaft);
-        mark *= smoothstep(0.0, 0.30, beat) * (1 - smoothstep(0.62, 0.97, beat));
-        // Each arrow comes and goes as a whole, by where its middle is, and never half faded.
-        float middle = ahead - row;
-        mark *= inside * (1 - smoothstep(1.6, 4.0, py)) * smoothstep(11.0, 15.0, middle) * (1 - smoothstep(38.0, 50.0, middle));
-        float edge = smoothstep(0.80, 0.98, e) * inside;
-        float base = inside * (0.20 + 0.03 * cos(time * 3.4)) + edge * 0.22;
-        float halo = exp(-outside * 9.0) * (1 - inside);
-        float fade = smoothstep(5.0, 11.0, ahead) * (1 - smoothstep(34.0, 56.0, ahead));
-        color = float3(0.05, 0.80, 0.38) * (base + halo * 0.18) * fade; a = max(base, halo * 0.10) * fade;
-        color = mix(color, float3(0.62, 1.0, 0.76), mark); a = max(a, mark * 0.95);
-        color *= cue; a *= cue;
     }
     float k = visible * in.alpha;
     return float4(color * k, a * k);

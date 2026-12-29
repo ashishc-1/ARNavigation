@@ -79,8 +79,11 @@ struct ActiveRoute {
     let maneuvers: [Maneuver]
     let expectedTime: TimeInterval
 
-    init?(_ route: MKRoute) {
-        self.init(steps: route.steps.map { ($0.polyline.coordinates, $0.instructions) },
+    /// `car` is where the car is by now, when the route was asked for from a place ahead of it.
+    init?(_ route: MKRoute, from car: CLLocationCoordinate2D? = nil) {
+        var steps = route.steps.map { ($0.polyline.coordinates, $0.instructions) }
+        if let car, !steps.isEmpty { steps[0].0.insert(car, at: 0) }
+        self.init(steps: steps,
                   expectedTime: route.expectedTravelTime, cornerRadius: 9)
     }
 

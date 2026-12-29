@@ -69,13 +69,13 @@ final class JunctionTests: XCTestCase {
         return abs(y - 76) < 0.3 && abs(x) < 1.8
     }
 
-    private func straight(_ time: Double) throws -> DrivingView {
+    private func straight(_ time: Double, speed: Double = 10) throws -> DrivingView {
         var o = [Float](repeating: 0, count: 6504)
         o[990] = 5
-        for (i, t) in DrivingView.times.enumerated() { o[i * 15] = Float(10 * t); o[495 + i * 15 + 1] = -3 }
+        for (i, t) in DrivingView.times.enumerated() { o[i * 15] = Float(speed * t); o[495 + i * 15 + 1] = -3 }
         for line in 0..<4 { for i in 0..<33 { o[4955 + line * 66 + i * 2] = Float(line) * 3.6 - 5.4; o[4955 + line * 66 + i * 2 + 1] = 1.22 } }
         o[5483 + 3] = 4; o[5483 + 5] = 4
-        o[5948] = 10
+        o[5948] = Float(speed)
         return try XCTUnwrap(o.withUnsafeBufferPointer { DrivingView($0, time: time) })
     }
 
@@ -155,13 +155,73 @@ final class JunctionTests: XCTestCase {
             XCTAssertEqual(try XCTUnwrap(t.exits.first).lane.right, 83 + RoadPicture.halfLane - 90, accuracy: 0.5)
             XCTAssertEqual(try XCTUnwrap(t.pictures.first).lane.right, try XCTUnwrap(t.exits.first).lane.right)
         }
-        // A right turn has nothing to do with that edge.
+        // A right turn goes by the right edge in the same way.
         var t = GuidanceTracker()
         t.begin(try route(1), at: 0)
         t.plan(with: try map([(["highway": "primary", "oneway": "yes", "lanes": "3"], [(-100, 90), (100, 90)])]))
-        let before = try XCTUnwrap(t.exits.first).lane.right
-        t.pictures = [dirt(southOf: 83, try XCTUnwrap(t.turns.first))]
-        XCTAssertEqual(try XCTUnwrap(t.exits.first).lane.right, before)
+        t.pictures = [dirt(southOf: 81, try XCTUnwrap(t.turns.first))]
+        XCTAssertEqual(try XCTUnwrap(t.exits.first).lane.right, 90 - 81 - RoadPicture.halfLane, accuracy: 0.5)
+    }
+
+    /// Drives north at `speed(second)`, never turning, on a route that turns right after 90 metres. Returns the tracker, how far
+    /// it had come when it gave the turn up, and whether it asked for a new route after that.
+    private func drivesOn(_ speed: (Double) -> Double, for seconds: Double) throws -> (t: GuidanceTracker, lost: Double?, asked: Bool) {
+        var t = GuidanceTracker(), y = 0.0, lost: Double?, asked = false
+        for i in 0...Int(seconds * 20) {
+            let now = Double(i) / 20
+            y += speed(now) / 20
+            t.add(pitch: 0, roll: 0, at: now)
+            if i % 20 == 0 {
+                asked = t.add(CLLocation(coordinate: at(0, y), altitude: 0, horizontalAccuracy: 5, verticalAccuracy: 5, course: 0, speed: speed(now), timestamp: Date()), age: 0, at: now)
+                if i == 0 { t.begin(try route(1), at: 0) }
+            }
+            t.advance(to: now)
+            t.add(try straight(now, speed: speed(now)), mounting: t.mounting)
+            if t.isLost, lost == nil { lost = y }
+        }
+        return (t, lost, asked)
+    }
+
+    /// Who drives past the turn does not want it any more. The line must not go on steering into it.
+    func testAPassedTurnIsLetGo() throws {
+        let (t, lost, asked) = try drivesOn({ _ in 10 }, for: 14)
+        XCTAssertLessThan(try XCTUnwrap(lost), 102)
+        XCTAssertGreaterThan(try XCTUnwrap(lost), 60)
+        XCTAssertTrue(asked, "it asks for a new route")
+        XCTAssertNil(t.maneuver)
+        let line = try XCTUnwrap(t.state(pose: CameraPose(height: 1.22))?.line).points
+        XCTAssertGreaterThan(line.count, 15)
+        XCTAssertLessThan(line.map { abs($0.x) }.max()!, 0.7, "straight on, along the road")
+    }
+
+    /// Slowing down for the turn and waiting in front of it is not driving past.
+    func testAWaitingCarKeepsItsTurn() throws {
+        let (t, lost, _) = try drivesOn({ max(0, 10 - max(0, $0 - 4) * 1.6) }, for: 20)
+        XCTAssertNil(lost)
+        XCTAssertNotNil(t.maneuver)
+    }
+
+    func testANewRouteGoesOnward() throws {
+        func to(_ p: [(Double, Double)], _ first: String) throws -> ActiveRoute {
+            try XCTUnwrap(ActiveRoute(steps: [([at(0, 0), at(p[0].0, p[0].1)], first), (p.map { at($0.0, $0.1) }, "Arrive at the destination")], expectedTime: 60))
+        }
+        let back = try to([(0, -300), (-200, -300)], "Turn right onto Main St"), round = try to([(0, 40), (8, 40), (8, -300)], "Make a U-turn"), onward = try to([(0, 300), (200, 300)], "Turn right onto Main St")
+        XCTAssertEqual(Reroute.best([back, round, onward], heading: 0)?.path.length, onward.path.length)
+        XCTAssertNil(Reroute.best([back, round], heading: 0))
+        let start = Geo.offset(from: origin, to: Reroute.start(from: origin, heading: 90, speed: 15))
+        XCTAssertEqual(start.east, 60, accuracy: 1)
+        XCTAssertEqual(start.north, 0, accuracy: 1)
+    }
+
+    /// The right edge counts where it is clear and even: a kerb with grass behind it, not trees that hang over the road.
+    func testTheRightEdgeIsAKerbAndNotATree() throws {
+        let c = try corner(1), o = Geo.offset(from: origin, to: c.exitPoint)
+        // Going east, with the map's lane 4 metres left of the edge.
+        let lane = (3..<31).map { (at: SIMD2(Double($0), 87 - o.north), right: SIMD2(0.0, -1.0)) }
+        let kerb = RoadPicture(corner: c, half: 60) { _, north in north + o.north < 83 ? [150, 125, 70] : [90, 90, 90] }
+        XCTAssertEqual(try XCTUnwrap(kerb.rightEdge(along: lane)).right, 4, accuracy: 0.4)
+        let trees = RoadPicture(corner: c, half: 60) { east, north in north + o.north < 83 ? (Int(east / 3) % 2 == 0 ? [150, 125, 70] : [60, 55, 20]) : [90, 90, 90] }
+        XCTAssertNil(trees.rightEdge(along: lane))
     }
 
     /// GPS says how fast the car was a moment ago. Braking must not leave the car metres too far on.

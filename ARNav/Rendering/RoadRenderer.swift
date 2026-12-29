@@ -459,8 +459,6 @@ final class RoadRenderer {
         strip(smooth(scene.lane), mode: 1, halfWidth: { _ in 1.6 }, glow: { _ in 0.25 }, extra: { _ in Double(scene.laneSide) * scene.laneCue })
             + sign(scene)
             + strip(smooth(scene.band, until: end), mode: 5, halfWidth: { $0.half }, glow: { _ in 0.25 }, extra: { p in
-                scene.stop.map { max(0, min(1, (p.s - $0) / 1.5)) * max(0, min(1, (p.ahead - 7) / 3)) } ?? 0 })
-            + strip(smooth(scene.path, until: end), mode: 0, halfWidth: { $0.half }, glow: { _ in 0.45 }, extra: { p in
                 // The first metres stay as they are: with the way right in front of the car gone, all seems switched off.
                 scene.stop.map { max(0, min(1, (p.s - $0) / 1.5)) * max(0, min(1, (p.ahead - 7) / 3)) } ?? 0 })
             + stopBar(scene)
