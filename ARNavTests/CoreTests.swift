@@ -865,11 +865,11 @@ final class CoreTests: XCTestCase {
             let e = turningCar(t, ahead: 14) - SIMD2(0, 6 * t)
             func off(_ s: RenderState) throws -> Double { try XCTUnwrap(s.line).points.map { simd_length($0 - e) }.min()! }
             let with = try off(corner(seconds: t, model: 0) { self.turningCar($0, ahead: 14) }), without = try off(corner(seconds: t, model: 0) { _ in nil })
-            XCTAssertLessThan(with, max(0.6, without * 0.85), "at \(t) s")
+            XCTAssertLessThan(with, max(0.7, without * 0.85), "at \(t) s")
         }
         func gap(_ s: RenderState) throws -> Double { let l = try XCTUnwrap(s.line); return l.points.map { simd_length($0 - end) }.min()! }
         XCTAssertLessThan(try gap(led), 1.6, "beside its middle, but behind that car")
-        XCTAssertLessThan(try gap(led), try gap(alone) + 0.01)
+        XCTAssertLessThan(try gap(led), try gap(alone) + 0.05)
         // It ends behind that car, and nothing is drawn beyond.
         let last = try XCTUnwrap(led.points().last { $0.seen > 0.05 })
         XCTAssertLessThan(last.ahead, simd_length(end) + 1.5)

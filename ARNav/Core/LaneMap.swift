@@ -37,6 +37,48 @@ struct LaneMap {
         return (0..<n).map { (middle + Double($0) + 0.5) * laneWidth }
     }
 
+    /// The way of a ramp or a slip lane, where the map draws it as a road of its own that bends: the middle of the road for one
+    /// lane, one spot a metre in the direction driven, from where it leaves the old road to well past the corner. Metres east and
+    /// north of the corner's own point. Nil at an ordinary corner, where the lines just meet.
+    func bend(of c: RouteCorner) -> [SIMD2<Double>]? {
+        guard !c.around else { return nil }
+        let a = c.exit * .pi / 180, way = SIMD2(sin(a), cos(a)), b = c.entry * .pi / 180, old = SIMD2(sin(b), cos(b))
+        func points(_ w: Way) -> [SIMD2<Double>] { w.geometry!.map { q in let o = Geo.offset(from: c.exitPoint, to: .init(latitude: q.lat, longitude: q.lon)); return [o.east, o.north] } }
+        // The piece of road the turn ends in, and what leads up to it, back to where it runs the way of the old road.
+        var best: (cost: Double, line: [SIMD2<Double>])?
+        for w in ways where w.tags!["highway"]!.hasSuffix("_link") {
+            for along in [true, false] where Self.lanes(w.tags!, along: along)?.count == 1 {
+                let p = along ? points(w) : points(w).reversed()
+                for (a, b) in zip(p, p.dropFirst()) where simd_length(b - a) > 0.5 {
+                    let u = simd_normalize(b - a), at = way * 10, q = a + u * max(0, min(simd_length(b - a), simd_dot(at - a, u))), cost = simd_length(q - at)
+                    guard simd_dot(u, way) > 0.8, cost < 9, best.map({ cost < $0.cost }) ?? true else { continue }
+                    best = (cost, p)
+                }
+            }
+        }
+        guard var line = best?.line else { return nil }
+        for _ in 0..<4 {
+            let d = line[1] - line[0]
+            guard simd_dot(simd_normalize(d), old) < 0.94, let before = ways.lazy.filter({ $0.tags!["highway"]!.hasSuffix("_link") && Self.lanes($0.tags!, along: true) != nil }).map(points)
+                .first(where: { simd_length($0.last! - line[0]) < 0.5 && simd_dot(simd_normalize($0.last! - $0[$0.count - 2]), simd_normalize(d)) > 0.7 }) else { break }
+            line = before.dropLast() + line
+        }
+        // One spot a metre, with the corners of the drawing rounded off.
+        var even = [line[0]], left = 1.0
+        for (a, b) in zip(line, line.dropFirst()) {
+            var at = a, l = simd_length(b - a)
+            while l >= left { at += (b - at) * (left / l); l = simd_length(b - at); left = 1; even.append(at) }
+            left -= l
+        }
+        guard even.count > 25 else { return nil }
+        let round = even.indices.map { i -> SIMD2<Double> in let k = min(6, i, even.count - 1 - i); return even[(i - k)...(i + k)].reduce(.zero, +) / Double(2 * k + 1) }
+        // Not before the corner is anywhere near, and not without a bend of its own.
+        let near = round.indices.min { simd_length_squared(round[$0]) < simd_length_squared(round[$1]) }!, from = max(0, near - 60)
+        func heading(_ i: Int) -> Double { let d = round[min(round.count - 1, i + 3)] - round[max(0, i)]; return atan2(d.x, d.y) }
+        guard near > 8, abs(remainder(heading(near) - heading(from), 2 * .pi)) > 0.26 else { return nil }
+        return Array(round[from..<min(round.count, near + 45)])
+    }
+
     private static func isCertain(_ tags: [String: String]) -> Bool {
         lanes(tags, along: true) == nil || lanes(tags, along: false) == nil || (Double(tags["lanes"] ?? "2") ?? 2) <= 2
     }

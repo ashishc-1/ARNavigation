@@ -17,6 +17,11 @@ struct RouteCorner: Equatable {
     /// How far from the corner the map itself starts to bend; large for slip lanes and sweeping ramps.
     var sweep = 0.0
 
+    /// How far before the meeting point of the two roads the turn begins, where the map itself draws a curve or a slip lane and
+    /// not just a corner; 0 where it does not. Even a slip lane drawn in two or three pieces is driven as one long bend.
+    /// Right turns are tighter, however long the map's curve: beginning sooner would cut over the corner.
+    var width: Double { min(angle > 0 ? 24 : 45, max(sweep > 22 ? sweep : 0, end - start > 20 ? (end - start) / 2 + 8 : 0)) }
+
     /// Finds the straight roads on either side of an instruction, or nil when there is no real corner there.
     /// Everything between them counts as one turn: the small box drawn at a big junction, or a slip lane in pieces.
     /// `side` is -1 or 1 when the instruction says so. A way back that runs beside the old road shows it too.

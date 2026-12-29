@@ -122,6 +122,48 @@ final class JunctionTests: XCTestCase {
         XCTAssertGreaterThan(abs(try end(knowing: false) - 86.5), 1.5)
     }
 
+    /// Grey road with dirt south of `edge`, metres north of the origin.
+    private func dirt(southOf edge: Double, _ c: RouteCorner) -> RoadPicture {
+        let o = Geo.offset(from: origin, to: c.exitPoint)
+        return RoadPicture(corner: c, half: 60) { _, north in north + o.north < edge ? [150, 125, 70] : [90, 90, 90] }
+    }
+
+    func testTheLeftEdgeOfARoadIsFoundOnThePhoto() throws {
+        let c = try corner(-1), north = Geo.offset(from: origin, to: c.exitPoint).north
+        // Going west, with the map's lane 4 metres right of the edge.
+        let lane = (3..<31).map { (at: SIMD2(-Double($0), 87 - north), right: SIMD2(0.0, 1.0)) }
+        let edge = try XCTUnwrap(dirt(southOf: 83, c).leftEdge(along: lane))
+        XCTAssertEqual(edge.right, -4, accuracy: 0.4)
+        XCTAssertEqual(edge.slant, 0, accuracy: 0.03)
+        // Nothing but grey says nothing.
+        XCTAssertNil(dirt(southOf: -500, c).leftEdge(along: lane))
+    }
+
+    /// The map's lanes may lie metres beside the real ones. A left turn ends in the lane beside the left edge all the same.
+    func testALeftTurnEndsBesideTheLeftEdge() throws {
+        let west = try map([(["highway": "primary", "oneway": "yes", "lanes": "3"], [(100, 90), (-100, 90)])])
+        for photoFirst in [true, false] {
+            var t = GuidanceTracker()
+            t.begin(try route(-1), at: 0)
+            let picture = dirt(southOf: 83, try XCTUnwrap(t.turns.first))
+            if photoFirst { t.pictures = [picture] }
+            t.plan(with: west)
+            if !photoFirst {
+                XCTAssertEqual(try XCTUnwrap(t.exits.first).lane.right, -3.5, accuracy: 0.3)
+                t.pictures = [picture]
+            }
+            XCTAssertEqual(try XCTUnwrap(t.exits.first).lane.right, 83 + RoadPicture.halfLane - 90, accuracy: 0.5)
+            XCTAssertEqual(try XCTUnwrap(t.pictures.first).lane.right, try XCTUnwrap(t.exits.first).lane.right)
+        }
+        // A right turn has nothing to do with that edge.
+        var t = GuidanceTracker()
+        t.begin(try route(1), at: 0)
+        t.plan(with: try map([(["highway": "primary", "oneway": "yes", "lanes": "3"], [(-100, 90), (100, 90)])]))
+        let before = try XCTUnwrap(t.exits.first).lane.right
+        t.pictures = [dirt(southOf: 83, try XCTUnwrap(t.turns.first))]
+        XCTAssertEqual(try XCTUnwrap(t.exits.first).lane.right, before)
+    }
+
     /// GPS says how fast the car was a moment ago. Braking must not leave the car metres too far on.
     func testDistanceIsRightAfterBraking() throws {
         var t = GuidanceTracker(), gone = 0.0
@@ -172,5 +214,67 @@ final class JunctionTests: XCTestCase {
         // Close by it is seen as a road, and it is drawn until it leaves the picture.
         let near = try last(corner: 12)
         XCTAssertGreaterThan(try XCTUnwrap(p.project(right: near.x, forward: near.y)).x, 1300)
+    }
+
+    // MARK: One path for everything
+
+    /// The model's path at 10 m/s, `off` metres to the right all along.
+    private func ahead(_ off: Double) -> [SIMD2<Double>] { DrivingView.times.map { SIMD2(off * min(1, $0), 10 * $0) } }
+
+    /// Near the car the camera decides, at the far end the lane that is wanted, and in between it is one even bend.
+    func testPathGoesFromWhatTheCameraSeesToTheLaneThatIsWanted() throws {
+        var path = try XCTUnwrap(PathPlan(way: (0..<90).map { SIMD2(0, Double($0)) }))
+        path.follow(ahead(0.8), times: DrivingView.times, found: true)
+        path.end(in: .found(spread: 0.4), aside: Dictionary(uniqueKeysWithValues: (50..<85).map { ($0, -3.0) }))
+        let p = path.solve()
+        XCTAssertEqual(p[0].x, 0, accuracy: 0.05)
+        XCTAssertEqual(p[14].x, 0.8, accuracy: 0.25)
+        XCTAssertEqual(p[75].x, -3, accuracy: 0.5)
+        let bends = (1..<(p.count - 1)).map { p[$0 + 1].x - 2 * p[$0].x + p[$0 - 1].x }
+        XCTAssertLessThan(bends.map { abs($0) }.max()!, 0.05)
+    }
+
+    /// A model that goes straight on where the route turns off counts up to there and no further.
+    func testPathTakesTheTurnThoughTheModelGoesStraightOn() throws {
+        let way = (0..<90).map { i in i < 25 ? SIMD2(0.0, Double(i)) : SIMD2(Double(i - 25), 25.0) }
+        var path = try XCTUnwrap(PathPlan(way: way))
+        XCTAssertLessThan(path.follow(ahead(0), times: DrivingView.times), 32)
+        path.end(in: .byGPS, aside: Dictionary(uniqueKeysWithValues: (35..<60).map { ($0, 0.0) }))
+        let end = path.solve()[60]
+        XCTAssertGreaterThan(end.x, 30)
+        XCTAssertEqual(end.y, 25, accuracy: 1)
+    }
+
+    /// A ramp is a road of its own and bends the way it is drawn. An ordinary corner has no such way.
+    func testRampIsFollowedAsItIsDrawn() throws {
+        // North, then round to the east on a ramp with a radius of 40 metres that leaves the road at 50.
+        let ramp = (0...9).map { k -> (Double, Double) in let a = Double(k) * .pi / 18; return (40 - 40 * cos(a), 50 + 40 * sin(a)) } + [(160, 90)]
+        let route = try XCTUnwrap(ActiveRoute(steps: [([at(0, 0), at(0, 50)], "Turn right onto the ramp"), (ramp.map { at($0.0, $0.1) }, "Arrive at the destination")], expectedTime: 60))
+        let m = try map([(["highway": "secondary", "lanes": "2"], [(0, 0), (0, 200)]), (["highway": "motorway_link", "oneway": "yes", "lanes": "1"], ramp)])
+        var t = GuidanceTracker()
+        for i in 0...60 {
+            let now = Double(i) / 20
+            t.add(pitch: 0, roll: 0, at: now)
+            if i % 20 == 0 {
+                _ = t.add(CLLocation(coordinate: at(0, 10 * now), altitude: 0, horizontalAccuracy: 5, verticalAccuracy: 5, course: 0, speed: 10, timestamp: Date()), age: 0, at: now)
+                if i == 0 {
+                    t.begin(route, at: 0)
+                    t.plan(with: m)
+                    let c = try XCTUnwrap(t.turns.first)
+                    XCTAssertNotNil(m.bend(of: c))
+                    t.pictures.append(RoadPicture(corner: c, half: 90) { _, _ in [90, 90, 90] })
+                }
+            }
+            t.advance(to: now)
+            t.add(try straight(now), mounting: t.mounting)
+        }
+        // Seen from the car, 30 metres on: every spot of the line on the ramp lies near the ramp.
+        let p = try XCTUnwrap(t.state(pose: CameraPose(height: 1.22))?.line).points.filter { $0.y > 28 && $0.x < 60 && $0.x > 6 }
+        XCTAssertGreaterThan(p.count, 20)
+        for q in p {
+            let e = SIMD2(q.x, q.y + 30), off = e.x < 40 ? abs(simd_length(e - SIMD2(40, 50)) - 40) : abs(e.y - 90)
+            XCTAssertLessThan(off, 2.5, "at \(e)")
+        }
+        XCTAssertNil(try map([(["highway": "primary", "oneway": "yes", "lanes": "3"], [(-100, 90), (100, 90)])]).bend(of: corner(1)))
     }
 }

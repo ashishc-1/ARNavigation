@@ -4,6 +4,8 @@ import simd
 
 /// Everything a view needs to draw one frame.
 struct RenderState {
+    /// The lane the next turn ends in, metres right of the route's line on the new road, where that is known; for the view from above.
+    var landing: (turn: Double, right: Double)?
     var car: CLLocationCoordinate2D
     var heading: Double
     var along: Double
@@ -111,7 +113,6 @@ struct GuidanceTracker {
     private(set) var pitch = RoadPitchFilter()
     private var lean = RoadRoll()
     private var plan: [SIMD2<Double>] = []
-    private var trust = Eased(0)
     /// When the last corner was done.
     private var turnedAt = -Double.infinity
     private var roll: Double { lean.value }
@@ -132,9 +133,13 @@ struct GuidanceTracker {
     /// When the model's path last said something about it.
     private var newRoadSeen = 0.0
     /// Pictures from above of the junctions on the route, as far as there are any.
-    var pictures: [RoadPicture] = [] { didSet { for i in pictures.indices { if let e = exits.first(where: { $0.corner == pictures[i].corner }), pictures[i].lane.right != e.lane.right { pictures[i].lane = e.lane } } } }
+    var pictures: [RoadPicture] = [] { didSet { matchLanes() } }
     /// What the map of lanes knows of a turn on the route: the lane it ends in and how many lanes may turn that way.
-    struct Exit { var corner: RouteCorner, lane: RoadPicture.Lane, turning: Int }
+    struct Exit { var corner: RouteCorner, lane: RoadPicture.Lane, turning: Int
+        /// The way of a ramp or slip lane, where it has one of its own; see `LaneMap.bend`.
+        var bend: [SIMD2<Double>]?
+        /// Whether the photo has been asked where the lane really lies.
+        var looked = false }
     private(set) var exits: [Exit] = []
     private var map: LaneMap?
     /// How many lanes further in than the nearest one this turn has to end.
@@ -154,10 +159,56 @@ struct GuidanceTracker {
         exits = corners.compactMap { c in
             guard let e = map.exit(of: c) else { return nil }
             let turning = map.turning(c.angle < 0 ? -1 : 1, at: path.coordinate(at: max(0, c.start - 8)), heading: c.entry) ?? 1
-            return Exit(corner: c, lane: .init(right: e.certain ? e.right : max(e.right, RouteCorner.usualShift(c.angle)), slant: e.slant, known: e.certain, more: e.count - 1), turning: turning)
+            return Exit(corner: c, lane: .init(right: e.certain ? e.right : max(e.right, RouteCorner.usualShift(c.angle)), slant: e.slant, known: e.certain, more: e.count - 1), turning: turning, bend: map.bend(of: c))
         }
-        let p = pictures
-        pictures = p
+        matchLanes()
+    }
+
+    /// Puts the lane each turn ends in where the photo shows it, and tells the photo. A left turn ends in the leftmost lane, and
+    /// that lies beside the left edge of the road, wherever the map's line runs.
+    private mutating func matchLanes() {
+        for i in exits.indices where !exits[i].looked && exits[i].corner.angle < 0 && !exits[i].corner.around {
+            guard let picture = pictures.first(where: { $0.corner == exits[i].corner }) else { continue }
+            exits[i].looked = true
+            let c = exits[i].corner, way = exits[i].bend ?? laneSpots(c, exits[i].lane)
+            // Only what lies on the new road itself.
+            let from = exits[i].bend == nil ? 2 : max(0, (way.indices.min { simd_length_squared(way[$0]) < simd_length_squared(way[$1]) } ?? 0) - 2)
+            let spots = way.indices.map { k -> (at: SIMD2<Double>, right: SIMD2<Double>) in
+                let d = way[min(way.count - 1, k + 4)] - way[max(0, k - 4)], n = max(0.01, simd_length(d))
+                return (way[k], SIMD2(d.y, -d.x) / n)
+            }
+            let part = Array(spots[min(from, spots.count)..<min(spots.count, from + (exits[i].bend == nil ? 28 : 38))])
+            guard let edge = picture.leftEdge(along: part) else { continue }
+            let half = Double(part.count) / 2
+            func shift(_ k: Double) -> Double { edge.right + RoadPicture.halfLane + edge.slant * (k - half) }
+            if let bend = exits[i].bend {
+                // Over to that lane by the time the ramp is reached.
+                exits[i].bend = bend.indices.map { k in
+                    let t = max(0, min(1, Double(k) / Double(max(1, from)))), w = t * t * (3 - 2 * t)
+                    return bend[k] + spots[k].right * (shift(Double(min(max(0, k - from), part.count))) * w)
+                }
+            }
+            // Read off where the new road begins.
+            exits[i].lane.right += shift(-Double(from) - 3)
+            exits[i].lane.slant += atan(edge.slant)
+            exits[i].lane.known = true
+        }
+        for i in pictures.indices {
+            if let e = exits.first(where: { $0.corner == pictures[i].corner }), pictures[i].lane.right != e.lane.right { pictures[i].lane = e.lane }
+        }
+    }
+
+    /// The lane of a turn's new road as the map has it, one spot a metre, metres east and north of the corner's own point.
+    private func laneSpots(_ c: RouteCorner, _ lane: RoadPicture.Lane) -> [SIMD2<Double>] {
+        guard let path = route?.path else { return [] }
+        let first = c.exit * .pi / 180 + lane.slant
+        var at = SIMD2(cos(first), -sin(first)) * lane.right, out: [SIMD2<Double>] = []
+        for d in 0..<32 {
+            let a = first + bendBeyond(c, Double(d), path)
+            at += SIMD2(sin(a), cos(a))
+            if d >= 3 { out.append(at) }
+        }
+        return out
     }
     /// The car on the picture of the junction ahead, and metres driven at the last look at its paint.
     private var onPicture: PicturePlace?
@@ -172,10 +223,6 @@ struct GuidanceTracker {
     /// Where the vehicle ahead was about a second ago, and how fast it has moved over the ground since.
     private var leadWas: (place: SIMD2<Double>, time: Double)?
     private var leadPace = Double.infinity
-    /// Metres driven at which the line leaves the old road for the turn.
-    private var turnAt: Double?
-    /// 0 to 1: how far the model's own path round the corner agrees with where the new road is believed to be.
-    private var fit = 0.0
     /// Place along the route beyond which the road cannot be seen.
     private var sight = Double.infinity
     private var lastMotion: Double?
@@ -184,9 +231,6 @@ struct GuidanceTracker {
     /// and moves, slowly, only when the plan really changes. It never lets the line out.
     private var band = LineSteadier(time: 0.25, slack: 0.15, most: 0.25)
     private var leader = Leader()
-    /// 0 to 1: how far the car ahead is the guide.
-    private var following = Eased(0)
-    private var guide: (at: Double, off: Double)?
     /// Where something begins to hide the line, in metres driven, and when that was read.
     private var cutAt: (place: Double, time: Double)?
     /// The latest looks, nil where nothing stood in the way.
@@ -197,10 +241,6 @@ struct GuidanceTracker {
     private var leadOff = false
     /// The right edge of the road as the driving model sees it, on the ground, and how likely a painted line is on the way there.
     private var kerb: (points: [SIMD2<Double>], time: Double) = ([], -.infinity), lineBeside = 0.0
-    /// Metres the line moves over toward the kerb before a right turn.
-    private var over = Eased(0)
-    /// 1 once the driving model's own path takes the turn the route wants, into the road the route goes on.
-    private var ownTurn = Eased(0)
     /// 1 while a whole turn is shown: then the line stays clear to its end instead of fading over the last part.
     private var softEnd = Eased(0)
     /// The edge of the hood in the picture, and which way the car runs when it goes straight. Neither ever moves, so what
@@ -211,15 +251,6 @@ struct GuidanceTracker {
     private var odometer = Odometer()
     /// The way ahead as the driving model last saw it, fixed to the ground.
     private var view: DrivingView?
-    /// Compass-like directions of the model's path for every metre from `start` on, averaged over its last few looks,
-    /// and how far ahead it could tell. `near` and `soon` are how far the car gets in one second and in three by its plan:
-    /// that far the path has proved right nearly always, and mostly.
-    private var trend = (start: 0.0, ways: [Double](), reach: 0.0, near: 0.0, soon: 0.0)
-    /// How far ahead the model's path is used.
-    private var credit = Eased(0)
-    private var learnedAt = 0.0
-    /// 0 to 1: how far the model is taking the turn the route asks for.
-    private var accord = 1.0
     private var yaw = 0.0, yawLooks = 0
     private var rise: [Double] = []
     private var signals = SignalTracker()
@@ -313,20 +344,15 @@ struct GuidanceTracker {
         onPicture = nil
         fresh = nil
         laying = false
-        turnAt = nil
         sight = .infinity
         steadier.reset()
         band.reset()
         leader.reset()
-        following = Eased(0)
-        guide = nil
         cutAt = nil
         cuts = []
         cutShown = Eased(200)
         leadOff = false
         kerb = ([], -.infinity)
-        over = Eased(0)
-        ownTurn = Eased(0)
         softEnd = Eased(0)
         reachShown = 30
         view = nil
@@ -613,7 +639,6 @@ struct GuidanceTracker {
             kerb = v.edgeDoubt[1] < 2.6 ? (edge, v.time) : (kerb.points, kerb.time)
             lineBeside += (v.lineChance[2] - lineBeside) * (1 - exp(-0.1 / 0.3))
         }
-        learn(v, turn: -mounting.yawOffset)
         noteNewRoad(v, turn: -mounting.yawOffset)
         // How fast the picture turns shows how far off the gyro is. Some are off by two degrees a second: between two GPS
         // fixes that turns the compass, and everything lying on the road with it.
@@ -656,287 +681,10 @@ struct GuidanceTracker {
         return v.path.map { then.ground(SIMD2($0.x * c + $0.y * s, $0.y * c - $0.x * s)) }
     }
 
-    /// The model's path seen from where the car is now, one spot a metre. Beyond its end it goes on as `other` does.
-    private func plain(_ other: RoadLine, upTo limit: Int = .max) -> (line: RoadLine, reach: Int)? {
-        guard plan.count > 3, let v = view, clock - v.time < 0.7 else { return nil }
-        let seen = plan.map(odometer.frame.view)
-        // The stretch driven since then is behind the car.
-        guard let k = seen.indices.dropLast().first(where: { seen[$0 + 1].y > 0.3 }) else { return nil }
-        let a = seen[k], b = seen[k + 1], t = max(0, min(1, -a.y / max(0.01, b.y - a.y)))
-        let raw = [a + (b - a) * t] + seen[(k + 1)...]
-        var line = RoadLine(points: [raw[0]], along: []), left = RoadLine.step
-        for (a, b) in zip(raw, raw.dropFirst()) {
-            var at = a, l = simd_length(b - a)
-            while l >= left, line.points.count < RoadLine.count { at += (b - at) * (left / l); l -= left; left = RoadLine.step; line.points.append(at) }
-            left -= l
-        }
-        if line.points.count - 1 > limit { line.points.removeLast(line.points.count - 1 - max(1, limit)) }
-        let reach = line.points.count - 1, last = line.points[reach]
-        guard var j = other.points.indices.min(by: { simd_length_squared(other.points[$0] - last) < simd_length_squared(other.points[$1] - last) }) else { return (line, reach) }
-        // The way it was going eases into the way the other goes, so that there is no jog where one hands over to the other.
-        let before = line.points[reach] - line.points[max(0, reach - 2)], own = atan2(before.x, before.y)
-        var beyond = 0.0
-        while line.points.count < other.points.count, j < other.points.count - 1 {
-            beyond += 1
-            let step = other.points[j + 1] - other.points[j], t = min(1, beyond / 9), a = atan2(step.x, step.y)
-            let way = own + remainder(a - own, 2 * .pi) * (t * t * (3 - 2 * t))
-            line.points.append(line.points[line.points.count - 1] + SIMD2(sin(way), cos(way)) * simd_length(step))
-            j += 1
-        }
-        return (line, reach)
-    }
-
     /// Metres to where a U-turn begins, if one is next. The model knows none, so its path counts only up to there.
     private var untilRound: Int {
         guard let c = corner, c.around, let h = direction, let curve = turnCurve(c, heading: h) else { return .max }
         return Int(curve.straight)
-    }
-
-    /// How far the model goes where the route goes. It drives well but does not know the way: before a turn it may go
-    /// straight on or pick another road. Another lane, or a turn begun a little sooner or later, is no disagreement.
-    private func shared(_ m: RoadLine, _ reach: Int, with way: RoadLine) -> Int {
-        let used = trust.value > 0.5
-        // Standing or creeping, its path is a stub that points anywhere.
-        guard reach > 7, pace > 0.5 else { return 0 }
-        var close = 0
-        for d in 3...max(3, min(reach, 45, m.points.count - 2)) {
-            let q = m.points[d]
-            guard let j = way.points.indices.dropLast().min(by: { simd_length_squared(way.points[$0] - q) < simd_length_squared(way.points[$1] - q) }) else { return d }
-            let a = m.points[d + 1] - m.points[max(0, d - 2)], b = way.points[j + 1] - way.points[max(0, j - 2)]
-            let bent = abs(remainder(atan2(a.x, a.y) - atan2(b.x, b.y), 2 * .pi)), gap = simd_length(way.points[j] - q)
-            // Where they part for good, the route takes over from the last place where they ran side by side.
-            guard gap < (used ? 6 : 3) + Double(d) * 0.08, bent < (used ? 1.2 : 0.8) else { return close }
-            if bent < 0.3 { close = d }
-        }
-        return reach
-    }
-
-    /// Adds one look at the path to the running average. Only directions are kept: the line always starts at the car.
-    private mutating func learn(_ v: DrivingView, turn: Double) {
-        let then = odometer.frame(at: v.time), facing = atan2(then.s, then.c)
-        defer { learnedAt = v.time }
-        var ways: [Double] = [], length = 0.0
-        let whole = zip(v.path.dropFirst(), v.path).reduce(0) { $0 + hypot($1.0.x - $1.1.x, $1.0.y - $1.1.y) }
-        for i in 1..<v.path.count {
-            let step = SIMD2(v.path[i].x - v.path[i - 1].x, v.path[i].y - v.path[i - 1].y), l = simd_length(step)
-            guard v.doubt[i] < 1 + length * 0.03 else { break }
-            // Standing still, the path shrinks to a dot and its direction means nothing.
-            guard l > 0.02 else { continue }
-            // Where it comes to a stop the last few centimetres point anywhere.
-            if length > 3, whole - length < 0.7 { break }
-            length += l
-            while Double(ways.count) + 0.5 < length { ways.append(atan2(step.x, step.y) + turn + facing) }
-        }
-        let start = then.gone, shift = Int((start - trend.start).rounded())
-        func far(_ i: Int) -> Double { min(Double(ways.count), zip(v.path.prefix(i + 1).dropFirst(), v.path).reduce(0) { $0 + hypot($1.0.x - $1.1.x, $1.0.y - $1.1.y) }) }
-        let near = far(10), soon = far(18)
-        guard !trend.ways.isEmpty, shift >= 0, clock - (view?.time ?? 0) < 1 else { trend = (start, ways, Double(ways.count), near, soon); return }
-        // By the clock, so it settles equally fast however often the model looks.
-        let since = max(0.02, min(0.5, v.time - learnedAt))
-        // Standing still nothing moves on the ground, so there is time to average out the model's changes of mind.
-        let blend = 1 - exp(-since / (pace < 0.3 ? 3 : 0.2)), stretch = 1 - exp(-since / 0.4)
-        // Whole metres only, so nothing slides between one look and the next.
-        var old = Array(trend.ways.dropFirst(shift))
-        for k in ways.indices {
-            if k < old.count { old[k] += remainder(ways[k] - old[k], 2 * .pi) * blend } else { old.append(ways[k]) }
-        }
-        trend = (trend.start + Double(shift), old, max(0, trend.reach - Double(shift)), max(0, trend.near - Double(shift)), max(0, trend.soon - Double(shift)))
-        trend.reach += (Double(ways.count) - trend.reach) * stretch
-        trend.near += (near - trend.near) * stretch
-        trend.soon += (soon - trend.soon) * stretch
-    }
-
-    /// The line as the driving model sees it, as far as it can tell. Beyond that `expected`, which comes from the map,
-    /// only gives the direction: the line carries on from where the model's path ends and is not pulled anywhere.
-    /// At a corner `turnLine` draws it instead.
-    private mutating func seenLine(expected: RoadLine, _ dt: Double) -> RoadLine? {
-        guard let v = view, clock - v.time < 0.7, expected.points.count > 4 else { credit = Eased(0); return nil }
-        let skip = max(0, odometer.gone - trend.start)
-        var reach = min(Double(trend.ways.count) - skip, trend.reach - skip)
-        // Read between the metre marks, so the line glides as the car moves.
-        var way: [Double] = (0..<max(0, Int(reach))).map { i in
-            let p = skip + Double(i), k = min(Int(p), trend.ways.count - 1), n = min(k + 1, trend.ways.count - 1)
-            return remainder(trend.ways[k] + remainder(trend.ways[n] - trend.ways[k], 2 * .pi) * (p - Double(k)) - odometer.facing, 2 * .pi)
-        }
-        func turn(_ l: RoadLine, _ i: Int) -> Double {
-            let a = max(0, min(l.points.count - 2, i)), d = l.points[a + 1] - l.points[a]
-            return atan2(d.x, d.y)
-        }
-        // Waiting or creeping behind someone, the line runs straight up to them and no further by the model's path:
-        // at walking pace that path is short and wavers, and now and then it steers round the car in front.
-        var waiting: Double?
-        if let q = queue, case let p = odometer.frame.view(q.place), p.y > 2 {
-            // Someone a little to one side in the lane is no reason to leave its middle.
-            way = [Double](repeating: atan2(max(-0.8, min(0.8, p.x)), max(10, p.y)), count: Int(p.y) + 4)
-            reach = Double(way.count)
-            waiting = p.y
-        }
-        // Where the route simply goes on, the model may still fancy a side road or a driveway. A bend that the map knows
-        // nothing of at all is not taken.
-        if self.corner == nil, waiting == nil, way.count > 12, let path = route?.path {
-            let here = way[0..<5].reduce(0, +) / 5, base = path.bearing(at: along + 3), on = min(path.length - 1, along + 45)
-            if along + 30 < path.length, abs(Geo.wrap180(path.bearing(at: on) - base)) < 25 {
-                for i in 5..<way.count {
-                    let map = Geo.wrap180(path.bearing(at: min(on, along + 3 + Double(i))) - base) * .pi / 180
-                    // Only ever a bend less, never one more: where the road goes, the camera knows better.
-                    let most = abs(map) + 0.28
-                    way[i] = here + max(-most, min(most, remainder(way[i] - here, 2 * .pi)))
-                }
-            }
-        }
-        var use = max(0, reach)
-        let corner = self.corner.flatMap { c in direction.map { (c, c.left(from: $0) * .pi / 180) } }.flatMap { abs($0.1) > 0.25 ? $0 : nil }
-        if let c = self.corner, !c.around, let h = direction, let line = turnLine(c, left: Geo.wrap180(c.exit - h) * .pi / 180, way: way, firm: waiting == nil ? Int(max(0, trend.near - skip)) : way.count, soon: waiting == nil ? Int(max(0, trend.soon - skip)) : way.count, behind: waiting, count: expected.points.count, dt) { return line }
-        turnAt = nil
-        if let (_, left) = corner, way.count > 4 {
-            // Where the turn is due but the model is not taking it, only its path up to there counts.
-            var begin = way.count
-            for i in 0..<min(way.count, expected.points.count - 1) where abs(turn(expected, i)) > 0.2 && turn(expected, i) * left > 0 { begin = i; break }
-            let due = abs(turn(expected, way.count - 1)), taken = way[way.count - 1] * (left < 0 ? -1 : 1)
-            // Changing its mind for a moment does not count: agreement builds up and fades over about a second.
-            let agrees = begin < way.count && due > 0.4 ? max(0, min(1, taken / due / 0.35)) : 1
-            accord += (agrees - accord) * (1 - exp(-dt / 0.6))
-            use = use * accord + min(use, Double(max(3, begin - 2))) * (1 - accord)
-        } else { accord = 1 }
-        if credit.value == 0 { credit = Eased(use) } else { credit.move(to: use, time: use < credit.value ? 0.5 : 0.35, dt: dt) }
-        let edge = min(reach, credit.value)
-        // Beyond the path: painted lines and road edges first, then the bends the map expects.
-        let count = expected.points.count
-        var directions = [Double](repeating: 0, count: count)
-        let end = way.isEmpty ? turn(expected, 0) : way[max(0, min(way.count - 1, Int(edge) - 1))]
-        let base = turn(expected, max(0, Int(edge) - 1))
-        for i in 0..<count {
-            let d = Double(i), ahead = turn(expected, i)
-            // At a corner the map knows the new road's direction; elsewhere only how much the road bends from here.
-            let guess = corner != nil ? ahead : end + max(-0.6, min(0.6, ahead - base))
-            let w = max(0, min(1, (edge - d) / min(8, max(1, edge * 0.6))))
-            directions[i] = i < way.count ? way[i] * w + guess * (1 - w) : guess
-        }
-        var out = RoadLine(points: [.zero], along: [])
-        for i in 0..<(count - 1) { out.points.append(out.points[i] + SIMD2(sin(directions[i]), cos(directions[i])) * RoadLine.step) }
-        return out
-    }
-
-    /// The line through a corner as one curve: the model's path for the next few seconds, the old road on to the
-    /// junction, then round into the new road's lane, wherever on the ground that is thought to be. Nothing here is
-    /// read off the map by distance, so a map corner that lies a few metres wrong cannot kink it.
-    private mutating func turnLine(_ c: RouteCorner, left: Double, way seen: [Double], firm: Int, soon: Int, behind queued: Double? = nil, count: Int, _ dt: Double) -> RoadLine? {
-        guard let road = newRoadHere(), let path = route?.path else { return nil }
-        // The first metres go the way the car is being steered this moment: the gyro knows that better than the model,
-        // which is a little late into a turn and out of it.
-        var way = seen
-        if pace > 2, queued == nil {
-            let reach = max(5, min(12, pace * 1.5)), from = -headingBias * .pi / 180 + bend * LineSteadier.leadOfRearWheels
-            for i in way.indices where Double(i) < reach {
-                let w = pow(1 - Double(i) / reach, 2)
-                way[i] += remainder(from + bend * (Double(i) + 0.5) - way[i], 2 * .pi) * w
-            }
-        }
-        let to = atan2(road.way.x, road.way.y), side = left < 0 ? -1.0 : 1.0
-        // A turn does not begin by swinging the other way: where the path does that just before, that bit is left out.
-        func fair(_ k: Int) -> Int {
-            var j = k
-            while j > 6, j > k - 14, (way[j - 1] - way[j - 6]) * side < -0.04 { j -= 1 }
-            return j
-        }
-        // Further out than three seconds the model's path is too often wrong near a junction to draw by, unless the car
-        // is moving and the path comes round into the new road's lane about where that is believed to be: then all
-        // the model is sure of counts.
-        var spot = SIMD2<Double>.zero, lands = false
-        for i in way.indices {
-            if abs(remainder(to - way[i], 2 * .pi)) < 0.26 { lands = abs(simd_dot(spot - road.point, SIMD2(road.way.y, -road.way.x))) < 3; break }
-            spot += SIMD2(sin(way[i]), cos(way[i])) * RoadLine.step
-        }
-        fit += ((lands ? max(0, min(1, pace / 1.5)) : 0) - fit) * (1 - exp(-dt / 0.4))
-        // Nobody keeps turning past the road they are turning onto: a path that swings on beyond it ends there.
-        let over = way.firstIndex { remainder($0 - to, 2 * .pi) * side > 0.1 } ?? way.count
-        let n = fair(min(way.count, over, soon + Int(Double(max(0, way.count - soon)) * fit)))
-        // Past it the old road runs on as the map bends it, as far as the junction.
-        let last = n > 2 ? (way[n - 1] + way[n - 2] + way[n - 3]) / 3 : n > 0 ? way[n - 1] : -headingBias * .pi / 180 + bend * LineSteadier.leadOfRearWheels
-        let from = path.bearing(at: min(along + Double(n), c.start))
-        func old(_ i: Int) -> Double {
-            i < n ? way[i] : last + max(-0.6, min(0.6, Geo.wrap180(path.bearing(at: min(along + Double(i), c.start)) - from) * .pi / 180))
-        }
-        func ahead(_ q: SIMD2<Double>, _ d: Double) -> Double? {
-            let cross = sin(d) * road.way.y - cos(d) * road.way.x, gap = road.point - q
-            return abs(cross) > 0.12 ? (gap.x * road.way.y - gap.y * road.way.x) / cross : nil
-        }
-        // Walk out along it to where an ordinary turn has to begin to come out in the new lane. Where the model shows
-        // the road that is as late as can be; beyond, a slip lane or ramp on the map may begin it sooner.
-        var spots: [SIMD2<Double>] = [.zero], begin: Int?, arrive: Int?
-        for i in 0..<(count - 1) {
-            let d = old(i), q = spots[i], remaining = remainder(to - d, 2 * .pi)
-            if arrive == nil, abs(remaining) < 0.26 { arrive = i }
-            // No turn begins before a vehicle that is waiting for the same junction.
-            if begin == nil, arrive == nil, Double(i) > (queued ?? -9) + 3, let a = ahead(q, d) {
-                let usual = RouteCorner.tangent(for: remaining * 180 / .pi)
-                if a < (i < n || c.sweep <= 22 ? usual : max(usual, min(45, c.sweep))) { begin = i }
-            }
-            if i >= n, begin != nil || arrive != nil { break }
-            spots.append(q + SIMD2(sin(d), cos(d)) * RoadLine.step)
-        }
-        guard begin != nil || arrive != nil else { return nil }
-        // The junction is already behind, or the new road lies the other way: nothing to curve onto.
-        if begin == 0, let a = ahead(.zero, old(0)), a < -6 { return nil }
-        if queued != nil, let b = begin, let a = ahead(spots[b], old(b)), a < -6 { return nil }
-        if let b = begin, b <= n, arrive == nil || arrive! > b { begin = fair(b) }
-        let geometric = min(begin ?? count, arrive ?? count), there = arrive.map { $0 < n } ?? false
-        // Is the model itself turning, a fair part of what a turn begun there would have by the end of its path? Changing its mind for a moment does not count: agreement builds up and fades over about a second.
-        let room = 2 * RouteCorner.tangent(for: left * 180 / .pi) + 2
-        if there { accord += (1 - accord) * (1 - exp(-dt / 0.6)) } else if n > 3 {
-            let due = abs(left) * max(0, min(1, Double(n - 1 - geometric) / room)), taken = (way[n - 1] - way[0]) * side
-            accord += (max(0, min(1, taken / (0.15 + due * 0.35))) - accord) * (1 - exp(-dt / 0.6))
-        }
-        // Where it is, its path counts to the end and the curve carries on from there. Where it is not, the map may
-        // begin the turn sooner, but never within the next second's driving: that far the car's way is as good as known.
-        var wish = odometer.gone + Double(max(geometric, n)) * accord + Double(max(geometric, min(firm, n))) * (1 - accord)
-        // A solid line on that side runs up to the junction: the turn begins only where it ends. Unless the model is
-        // plainly turning already.
-        let open = queued == nil ? (side < 0 ? solid.left : solid.right) - 4 : -.infinity
-        wish += max(0, min(25, open - wish)) * (1 - accord)
-        // Kept as a place on the ground, so it does not lag as the car comes up to it.
-        turnAt = turnAt.map { $0 + (wish - $0) * (1 - exp(-dt / 0.4)) } ?? wish
-        let start = max(0, min(Double(spots.count - 1), turnAt! - odometer.gone)), k = min(Int(start), max(0, spots.count - 2))
-        let d = old(Int(start)), ray = SIMD2(sin(d), cos(d)), q = spots.count > 1 ? spots[k] + (spots[k + 1] - spots[k]) * (start - Double(k)) : .zero
-        var line = RoadLine(points: Array(spots.prefix(Int(start) + 1)), along: [])
-        // From there on, one metre at a time: the curve, then the new road.
-        var tail: [SIMD2<Double>] = [q], p = q, far = 0.0, lean = remainder(to - d, 2 * .pi), end = to
-        // A path that has already come round to the new road and gone on is on it, wherever it points by then.
-        if arrive.map({ Double($0) < start }) ?? false { if abs(lean) > 0.4 { end = d; lean = 0 } }
-        // Most of the way round, the car is coming out wherever in the new road's width it will: only the direction
-        // is left to finish. Before that the curve aims for the lane.
-        else if abs(left) >= 0.7, abs(lean) >= 0.26, let a = ahead(q, d) {
-            // At its speed the car cannot turn tighter than this, braking as hard as people do. If the new road
-            // would need it to, the road must lie further on than was thought.
-            let tight = max(4, min(RouteCorner.tangent(for: lean * 180 / .pi), max(0, pace * pace - 8 * start) / 4 * tan(abs(lean) / 2)))
-            let push = start < Double(max(firm, Int(Double(n) * accord))) ? max(0, tight - a) : 0
-            if push > 0.5, corner.map({ !laneIsKnown($0) }) ?? true { newRoad?.place(push * (ray.x * road.way.y - ray.y * road.way.x), sigma: 2, share: dt / 0.5) }
-            guard let curve = TurnCurve(exit: road.point - q + ray * push, way: road.way, ray: ray, sweep: c.sweep > 22 ? c.sweep : 0) else { return nil }
-            tail = curve.points(step: RoadLine.step).map { q + $0 }
-            far = Double(tail.count) - curve.joins
-            p = q + curve.landing + road.way * far
-            tail.append(p)
-            lean = 0
-        }
-        // Along the new road, with the bends the map shows there.
-        let mapPoint = direction.flatMap { mapped(c, $0) }.map { odometer.frame.view($0.point) } ?? road.point
-        let first = c.end + 4 + max(0, simd_dot(p - mapPoint, road.way) - far)
-        while tail.count + line.points.count < count + 1 {
-            // Coming out of the model's own turn, the last few degrees ease in.
-            let t = min(1, far / (8 + 16 * abs(lean))), ease = lean * (1 - t * t * (3 - 2 * t))
-            let b = end - ease + max(-0.6, min(0.6, Geo.wrap180(path.bearing(at: min(path.length, first + far + 0.5)) - c.exit) * .pi / 180))
-            p += SIMD2(sin(b), cos(b)) * RoadLine.step
-            far += RoadLine.step
-            tail.append(p)
-        }
-        var t = Double(line.points.count) - start
-        while line.points.count < count, t < Double(tail.count - 1) {
-            let i = Int(t)
-            line.points.append(tail[i] + (tail[i + 1] - tail[i]) * (t - Double(i)))
-            t += RoadLine.step
-        }
-        credit = Eased(start)
-        return line
     }
 
     // MARK: Junctions
@@ -1162,9 +910,6 @@ struct GuidanceTracker {
         if corner == nil, let next = corners.first(where: { $0.at > along - 4 && $0.start - along < 75 }) {
             corner = next
             newRoad = nil
-            turnAt = nil
-            accord = 0
-            fit = 0
         }
         guard let c = corner, let h = direction else { return }
         let side = c.angle > 0 ? 1.0 : -1.0, done = c.around ? 1 - c.left(from: h) * side / abs(c.angle) : Geo.wrap180(h - c.entry) * side / abs(c.angle)
@@ -1212,7 +957,6 @@ struct GuidanceTracker {
         laneSeenAt = -.infinity
         lanes.reset()
         newRoad = nil
-        turnAt = nil
         furtherIn = 0
     }
 
@@ -1259,7 +1003,6 @@ struct GuidanceTracker {
         if abs(e.right(of: m)) > 15 {
             newRoad = NewRoad(point: m.point, way: m.way, weight: 1 / 16)
             newRoad?.slide(to: odometer.here)
-            turnAt = nil
             return
         }
         // Both the lane and the car's place are known: then that is where it goes, and nothing seen on the way moves it.
@@ -1335,13 +1078,13 @@ struct GuidanceTracker {
         let off = Geo.wrap180(c.entry - h)
         if c.start - along > 32, abs(off) > 9 {
             let from = c.start - 30, r = off * .pi / 180
-            var curve = TurnCurve(exit: exit - local(path.smoothed(at: from)), way: way, ray: SIMD2(sin(r), cos(r)), sweep: c.sweep > 22 ? c.sweep : 0)
+            var curve = TurnCurve(exit: exit - local(path.smoothed(at: from)), way: way, ray: SIMD2(sin(r), cos(r)), sweep: c.width)
             curve?.lead = from - along
             return curve
         }
         // Where the car points says more about the next stretch than the map's idea of the road's direction.
         let hold = max(0, 1 - max(0, abs(off) - 6) / 8) * 0.3, r = off * hold * .pi / 180 + bend * LineSteadier.leadOfRearWheels
-        return TurnCurve(exit: exit, way: way, ray: SIMD2(sin(r), cos(r)), sweep: c.sweep > 22 ? c.sweep : 0)
+        return TurnCurve(exit: exit, way: way, ray: SIMD2(sin(r), cos(r)), sweep: c.width)
     }
 
     /// The line with the new road moved sideways by different amounts, for the camera to choose between.
@@ -1418,40 +1161,7 @@ struct GuidanceTracker {
         // Facing away from the route with no turn under way: any line drawn now would be nonsense.
         let lost = corner == nil && abs(Geo.wrap180(h - path.bearing(at: along))) > 100
         guard !lost, var fresh = freshLine(path, heading: h) else { steadier.reset(); band.reset(); return }
-        // At a turn the route decides. The model follows the road, or the car ahead, straight on until it sees for itself
-        // where to turn; only from then on is its path the better one.
-        if let t = self.turning { ownTurn.move(to: takesTheTurn(t.left * .pi / 180) ? 1 : 0, time: 0.4, dt: dt) } else { ownTurn = Eased(0) }
-        // Once a U-turn has begun there is nothing the model could add until the car is nearly round.
-        let circling = corner.map { $0.around && abs($0.left(from: h)) > 40 && untilRound < 2 } ?? false
-        if !circling, let seen = seenLine(expected: fresh, dt) { fresh = seen } else { turnAt = nil }
-        // The model drives, the map only knows the way. As long as the two mean the same road, the model's path is the
-        // line, as it is: it is right to a few centimetres, and nothing done to it here ever made it better. Where the
-        // model would go another way than the route, the line built from the map stands in until they agree again.
-        var fits = false
-        if queue == nil, !circling, self.turning == nil || ownTurn.value > 0.5 || untilRound < .max, let whole = plain(fresh), let p = plain(fresh, upTo: min(untilRound, shared(whole.line, whole.reach, with: fresh))) {
-            fits = p.reach > 9
-            let w = max(0, min(1, trust.value))
-            for i in fresh.points.indices where i < p.line.points.count { fresh.points[i] += (p.line.points[i] - fresh.points[i]) * w }
-        }
-        trust.move(to: fits ? 1 : 0, time: 0.5, dt: dt)
-        if !circling { join(&fresh) }
-        // Behind a car that goes the same way, the line leads up to it.
-        var share = 0.0
-        if let a = aim(fresh) {
-            guide = guide.map { ($0.at + (a.at - $0.at) * (1 - exp(-dt / 0.3)), $0.off + (a.off - $0.off) * (1 - exp(-dt / 0.3))) } ?? (a.at, a.off)
-            share = a.share
-        } else if following.value < 0.02 { guide = nil }
-        following.move(to: share, time: 0.6, dt: dt)
-        if following.value > 0.01, let g = guide {
-            // As if steering a little more or a little less all the way there.
-            let share = min(1, following.value), was = fresh.points
-            for i in was.indices.dropFirst() {
-                let d = was[min(was.count - 1, i + 1)] - was[i - 1], n = max(0.01, simd_length(d)), t = Double(i) / g.at
-                fresh.points[i] += SIMD2(d.y, -d.x) / n * (g.off * share * (t < 1 ? t * t : 1))
-            }
-        }
-        moveOver(&fresh, dt)
-        straighten(&fresh)
+        fresh.points = chosen(path, round: fresh, heading: h)
         approach(fresh, h, dt)
         // The pin only says how far to go. The line stays on the road and stops there.
         let left = max(0, Int(finish - along))
@@ -1487,99 +1197,28 @@ struct GuidanceTracker {
         cutShown.move(to: end, time: coming ? 0.3 : 0.9, dt: dt)
     }
 
-    /// Up to a turn people drive straight on, or lean over evenly, and then turn. The pieces the line is made of there, the
-    /// model's way, the kerb and the map, each add a small bend of their own, and together they look like a snake. So from
-    /// the car to where the turn begins it is one even curve that bends only one way.
-    private func straighten(_ line: inout RoadLine) {
-        guard let t = turning, !t.corner.around else { return }
-        let p = line.points, side = Double(t.side)
-        func way(_ i: Int) -> Double { let d = p[i + 1] - p[i]; return atan2(d.x, d.y) }
-        // Well into the turn, and from there back to where it began.
-        guard let deep = (0..<max(0, p.count - 1)).first(where: { way($0) * side > abs(t.left) * .pi / 180 * 0.4 }), deep > 10 else { return }
-        var b = deep
-        while b > 6, way(b) * side > atan2(p[b].x, p[b].y) * side + 0.14 { b -= 1 }
-        guard b > 9 else { return }
-        // It starts the way the car is going and reaches that place with a single, even bend.
-        let end = p[b], first = p[1] - p[0], start = simd_length(first) > 0.01 ? simd_normalize(first) : [0, 1]
-        let middle = start * (simd_dot(end, start) / 2)
-        // Close to the turn there is no room left to change anything.
-        let share = min(1, Double(b - 9) / 8)
-        for i in 1..<b {
-            let u = Double(i) / Double(b), q = middle * (2 * u * (1 - u)) + end * (u * u)
-            line.points[i] += (q - p[i]) * share
+    /// The one path to take, seen from the car: chosen as a whole between the plan, the model's path and the car ahead.
+    private func chosen(_ route: RoutePath, round line: RoadLine, heading h: Double) -> [SIMD2<Double>] {
+        let around = corner?.around == true, plain = around ? nil : plainWay(route, heading: h)
+        guard var path = PathPlan(way: plain?.points ?? PathPlan.even(line.points)) else { return line.points }
+        let begin = around ? untilRound : Int.max, found = corner.map(laneIsKnown) ?? false
+        if let q = queue, case let p = odometer.frame.view(q.place), p.y > 2 {
+            // Behind a waiting car the way leads up to it. At walking pace the model's path is a stub that wavers, and now and
+            // then it steers round the car in front. Someone a little to one side is no reason to leave the middle of the lane.
+            let i = min(path.way.count - 1, Int(p.y))
+            path.pass(at: i, off: simd_dot(SIMD2(max(-0.8, min(0.8, p.x)), p.y) - path.way[i], path.across(i)), spread: 0.3)
+        } else if let v = view, clock - v.time < 0.7, plan.count == DrivingView.count {
+            // Where the route simply goes on, the model may still fancy a side road or a driveway.
+            path.follow(plan.map(odometer.frame.view), times: DrivingView.times, limit: begin, open: corner == nil, found: found)
         }
-    }
-
-    /// How far from the kerb people drive up to a right turn; measured on the test drives, 2.1 to 3.2 metres.
-    private static let berth = 2.6
-    /// Before a right turn the way leads along the kerb. Where the road widens into a lane for the turn, the model stays with
-    /// the lane that goes straight on, and so would the line.
-    private mutating func moveOver(_ line: inout RoadLine, _ dt: Double) {
-        let p = line.points
-        var want = 0.0, begin = p.count
-        if let t = turning, t.side > 0, !t.corner.around, queue == nil, pace > 2, clock - kerb.time < 0.7, p.count > 20 {
-            begin = (0..<p.count - 1).first { let d = p[$0 + 1] - p[$0]; return atan2(d.x, d.y) > 0.17 } ?? p.count
-            if Double(begin) < pace * 8, begin > 8 {
-                let edge = kerb.points.map(odometer.frame.view)
-                // How far the kerb lies beside the line where it can be seen, well before the corner opens.
-                let gaps = stride(from: 5, through: min(36, begin - 3), by: 1).compactMap { i -> Double? in
-                    let way = simd_normalize(p[i + 1] - p[i - 1]), across = SIMD2(way.y, -way.x)
-                    for (a, b) in zip(edge, edge.dropFirst()) {
-                        let u = simd_dot(a - p[i], way), v = simd_dot(b - p[i], way)
-                        if u <= 0, v > 0 { let q = a + (b - a) * (-u / max(0.01, v - u)); return simd_dot(q - p[i], across) }
-                    }
-                    return nil
-                }.sorted()
-                // The narrowest place on the way counts. At a side street the kerb is gone for a few metres, and moving over
-                // into that gap and back again would look as if the way were not clear.
-                if gaps.count > 8, lineBeside < 0.35 { want = max(0, min(2.4, gaps[gaps.count / 10] - Self.berth)) }
+        if around { path.hold(from: begin) } else if let c = corner, let plain, !plain.aside.isEmpty {
+            if c.angle > 0, queue == nil, pace > 2, clock - kerb.time < 0.7, lineBeside < 0.35 {
+                path.lean(toKerb: kerb.points.map(odometer.frame.view), from: Int(max(12, pace * 1.8)), until: (plain.aside.keys.min() ?? 0) - 10)
             }
-        }
-        over.move(to: want * (1 - min(1, max(0, ownTurn.value))), time: 0.7, dt: dt)
-        guard over.value > 0.03, p.count > 6 else { return }
-        // Across the first seconds' driving, then held to the corner, and gone by the time the new road is reached.
-        let reach = max(12, pace * 1.8), from = Double(min(begin, p.count))
-        for i in 1..<(p.count - 1) {
-            let d = p[i + 1] - p[i - 1], n = max(0.01, simd_length(d))
-            let u = min(1, Double(i) / reach), rise = u * u * (3 - 2 * u), v = max(0, min(1, (Double(i) - from) / 16)), fall = 1 - v * v * (3 - 2 * v)
-            line.points[i] += SIMD2(d.y, -d.x) / n * (over.value * rise * fall)
-        }
-    }
-
-    /// Metres beside the lane expected there that are left alone, a lane more and what GPS may be off, and over how many the line comes back.
-    private static let lanes = 4.5, back = 14.0
-    /// Whatever way the line comes round a corner, it goes on in the road the route takes: not on the pavement beside it, nor
-    /// across the island into the other half. A lane more or less is left to whoever drew the turn.
-    private func join(_ line: inout RoadLine) {
-        guard let t = turning, !t.corner.around, let road = newRoadHere() else { return }
-        let across = SIMD2(road.way.y, -road.way.x), to = atan2(road.way.x, road.way.y), p = line.points
-        guard let from = (0..<p.count - 1).first(where: { let d = p[$0 + 1] - p[$0]; return abs(remainder(to - atan2(d.x, d.y), 2 * .pi)) < 0.7 }) else { return }
-        for i in from..<p.count {
-            let off = simd_dot(p[i] - road.point, across), band = laneIsKnown(t.corner) ? max(Self.tight, onPicture?.spread ?? 0) : laneIsLikely(t.corner) ? Self.loose : Self.lanes, over = off - max(-band, min(band, off))
-            let u = min(1, Double(i - from) / Self.back), w = u * u * u * (u * (6 * u - 15) + 10)
-            line.points[i] -= across * (over * w)
-        }
-    }
-
-    /// Does the driving model's path go round the corner itself, and come out about where the new road is?
-    private func takesTheTurn(_ left: Double) -> Bool {
-        guard plan.count > 4, let road = newRoadHere() else { return false }
-        let p = plan.map(odometer.frame.view), side = left < 0 ? -1.0 : 1.0, to = atan2(road.way.x, road.way.y)
-        for i in p.indices.dropFirst(2) where p[i].y > 1 || abs(p[i].x) > 2 {
-            let d = p[i] - p[i - 1]
-            guard simd_length(d) > 0.2 else { continue }
-            let way = atan2(d.x, d.y)
-            // Most of the way round is enough: how it goes on from there is plain.
-            if way * side > abs(left) * 0.6 {
-                let off = simd_dot(p[i] - road.point, SIMD2(road.way.y, -road.way.x)), togo = remainder(to - way, 2 * .pi)
-                guard let c = corner, laneIsLikely(c) else { return abs(off) < 4 + 14 * abs(sin(togo)) }
-                // Where the lane is known, a path into another one is not the turn that is wanted. What is left of the turn
-                // still takes the path a few metres on towards the new road.
-                let room = laneIsKnown(c) ? 1.2 : Self.loose - 0.3, rest = 1 - cos(togo), short = off * side
-                return short > 3 * rest - room && short < 16 * rest + room
-            }
-        }
-        return false
+            path.end(in: found ? .found(spread: onPicture?.spread ?? 1) : laneIsLikely(c) ? .byGPS : .guessed, aside: plain.aside)
+        } else { path.keep() }
+        if let a = aim(RoadLine(points: path.way, along: [])), a.share > 0.05 { path.pass(at: Int(a.at), off: a.off, spread: 0.8 / a.share.squareRoot()) }
+        return PathPlan.even(path.solve())
     }
 
     /// How far along the line the car has taken the turn that comes next, once that turn is near.
@@ -1634,6 +1273,101 @@ struct GuidanceTracker {
         // there is another lane.
         let most = min(2.2, 1 + Double(i) * 0.06)
         return (Double(i), off > 0 ? max(0, off - 0.8) : min(0, off + 0.8), max(0, min(1, (most * 1.5 - abs(off)) / (most * 0.5))))
+    }
+
+    /// Onto a ramp or slip lane, which the map draws as a bending road of its own: straight on to where it begins, or from
+    /// wherever on it the car is, and then along it. Nil where there is none, or the car has not taken it.
+    private func rampWay(_ c: RouteCorner, heading h: Double, first: Double) -> (points: [SIMD2<Double>], aside: [Int: Double], to: Double?)? {
+        guard let bend = exits.first(where: { $0.corner == c })?.bend, let path = route?.path, let car = placed else { return nil }
+        let a = h * .pi / 180, o = Geo.offset(from: car, to: c.exitPoint), known = laneIsKnown(c)
+        let q = bend.map { p -> SIMD2<Double> in
+            if known, let on = onPicture { return odometer.frame.view(on.ground(p)) }
+            let e = SIMD2(o.east + p.x, o.north + p.y)
+            return SIMD2(e.x * cos(a) - e.y * sin(a), e.x * sin(a) + e.y * cos(a))
+        }
+        func way(_ i: Int) -> SIMD2<Double> { simd_normalize(q[min(q.count - 1, i + 2)] - q[max(0, min(q.count - 3, i - 2))]) }
+        let near = q.indices.min { simd_length_squared(q[$0]) < simd_length_squared(q[$1]) }!, go = SIMD2(sin(first), cos(first))
+        var points = [SIMD2<Double>.zero], from = 0
+        if near == 0, simd_dot(q[0], go) > 0 {
+            // Still before it. The wheel is turned a little ahead, more so the more it bends away.
+            let turn = abs(remainder(atan2(way(3).x, way(3).y) - first, 2 * .pi)), early = max(6, RouteCorner.tangent(for: turn * 180 / .pi)), far = simd_dot(q[0], go)
+            while Double(points.count) < far - early, points.count < RoadLine.count { points.append(points[points.count - 1] + go) }
+            from = min(q.count - 12, Int(early))
+        } else {
+            // Too far beside it: the driver has gone another way.
+            guard near < q.count - 14, simd_length(q[near]) < 4 else { return nil }
+            from = min(q.count - 12, near + max(8, Int(simd_length(q[near]) * 6)))
+        }
+        guard from > 0 else { return nil }
+        // One even bend over to it.
+        let p = points[points.count - 1], e = q[from], d = way(from), l = simd_length(e - p)
+        guard l > 2, simd_dot(e - p, go) > 0 else { return nil }
+        let steps = max(2, Int(l * 1.04))
+        for k in 1...steps {
+            let t = Double(k) / Double(steps), t2 = t * t, t3 = t2 * t
+            points.append(p * (2 * t3 - 3 * t2 + 1) + go * (l * (t3 - 2 * t2 + t)) + e * (3 * t2 - 2 * t3) + d * (l * (t3 - t2)))
+        }
+        let on = points.count
+        points += q[(from + 1)...]
+        points = PathPlan.even(points)
+        while points.count < RoadLine.count {
+            let b = points[points.count - 1] - points[points.count - 4], s = Double(points.count - on), w = atan2(b.x, b.y) + Geo.wrap180(path.bearing(at: min(path.length - 1, c.end + s + 1), span: 10) - path.bearing(at: min(path.length - 1, c.end + s), span: 10)) * .pi / 180
+            points.append(points[points.count - 1] + SIMD2(sin(w), cos(w)))
+        }
+        let last = way(q.count - 3)
+        return (points, Dictionary(uniqueKeysWithValues: (min(on, points.count - 1)..<min(points.count, on + 36)).map { ($0, 0.0) }), atan2(last.x, last.y))
+    }
+
+    /// How the new road bends on beyond a corner, `d` metres into it, clockwise radians. Right behind the corner the map's line
+    /// is still coming round, and that is not the road's bend.
+    private func bendBeyond(_ c: RouteCorner, _ d: Double, _ path: RoutePath) -> Double {
+        let t = max(0, min(1, (d - 6) / 10)), bent = Geo.wrap180(path.bearing(at: min(path.length - 1, c.end + 6 + d), span: 10) - c.exit) * .pi / 180
+        return max(-0.5, min(0.5, bent)) * t * t * (3 - 2 * t)
+    }
+
+    /// The way as the plan alone has it, seen from the car: on along the road, and at a turn one single bend onto the new road.
+    /// Clean in shape before anything else. Where exactly the new road's lane lies is `aside`, metres right of this way for every
+    /// metre of it on the new road, and pulls only as hard as it is known.
+    private func plainWay(_ path: RoutePath, heading h: Double) -> (points: [SIMD2<Double>], aside: [Int: Double], to: Double?) {
+        // It leaves the way the car is going.
+        let first = -headingBias * .pi / 180 + bend * LineSteadier.leadOfRearWheels, n = RoadLine.count
+        var points = [SIMD2<Double>.zero]
+        func go(_ a: Double) { points.append(points[points.count - 1] + SIMD2(sin(a), cos(a)) * RoadLine.step) }
+        /// How the route bends from one place on it to another, clockwise radians.
+        func bends(_ from: Double, _ to: Double) -> Double { Geo.wrap180(path.bearing(at: min(path.length - 1, to), span: 8) - path.bearing(at: min(path.length - 1, from), span: 8)) * .pi / 180 }
+        guard let c = corner, !c.around, let road = newRoadHere(), abs(c.left(from: h)) > 15 else {
+            while points.count < n { go(first + bends(along + 2, along + 2 + Double(points.count))) }
+            return (points, [:], nil)
+        }
+        let to = atan2(road.way.x, road.way.y), left = remainder(to - first, 2 * .pi), side = left < 0 ? -1.0 : 1.0
+        var ray = first, lead = 0.0
+        // While the corner is still a way off, the road leads up to it with whatever bends it has.
+        if c.start - along > 32 {
+            lead = c.start - along - 30
+            while Double(points.count) < lead { go(first + bends(along + 2, along + 2 + Double(points.count))) }
+            ray = first + bends(along + 2, c.start - 26)
+        }
+        if let ramp = rampWay(c, heading: h, first: first) { return ramp }
+        let from = points[points.count - 1], turn = remainder(to - ray, 2 * .pi)
+        let least = 5.5 * tan(min(abs(turn), 2.1) / 2)
+        if turn * side > 0.2, let curve = TurnCurve(exit: road.point - from, way: road.way, ray: SIMD2(sin(ray), cos(ray)), sweep: c.width), curve.ahead > least {
+            for p in curve.points(step: RoadLine.step).dropFirst() where points.count < n { points.append(from + p) }
+        } else {
+            // No room left for a bend that ends in that lane, or nearly round already: the wheel comes back evenly from here.
+            let felt = bend * side > 0.02 ? 1 / abs(bend) : 10, radius = max(6, min(25, felt)), length = radius * abs(turn)
+            var d = 0.5
+            while d < length, points.count < n { go(ray + turn * d / length); d += RoadLine.step }
+        }
+        let landed = points.count - 1
+        while points.count < n { go(to + bendBeyond(c, Double(points.count - landed) + 4, path)) }
+        var aside: [Int: Double] = [:]
+        // How far off the lane lies is read where the way comes out. From there on both follow the same road, however it bends.
+        let across = SIMD2(road.way.y, -road.way.x), out = min(points.count - 1, landed + 1), off = simd_dot(road.point - points[out], across)
+        for i in max(1, landed - 6)..<max(2, min(n, landed + 30)) where i < points.count {
+            let d = points[i] - points[i - 1]
+            if i >= out { aside[i] = off } else if abs(remainder(to - atan2(d.x, d.y), 2 * .pi)) < 0.4 { aside[i] = simd_dot(road.point - points[i], across) }
+        }
+        return (points, aside, to)
     }
 
     /// The line as the latest readings alone would have it.
@@ -1710,7 +1444,7 @@ struct GuidanceTracker {
 
     func state(pose: CameraPose) -> RenderState? {
         if let route, onRoute {
-            return RenderState(car: placed ?? route.path.smoothed(at: along), heading: direction ?? route.path.bearing(at: along),
+            var state = RenderState(car: placed ?? route.path.smoothed(at: along), heading: direction ?? route.path.bearing(at: along),
                                along: along, path: route.path, maneuver: maneuver, pose: pose,
                                profile: profile, lanes: lanes.layout, advice: advice, speed: speed,
                                line: settled ? drivenLine : nil, band: settled ? band.line : nil, sight: min(odometer.gone + reachShown, odometer.gone + max(0, finish - along)), light: signalNow, stop: stopAt,
@@ -1718,6 +1452,10 @@ struct GuidanceTracker {
                                hold: max(0, min(1, hold.value)), bar: max(0, min(1, bar.value)), red: max(0, min(1, red.value)), clear: max(0, min(1, softEnd.value)), cut: odometer.gone + cutShown.value, lead: leadShown, start: [startSide.value, startDown?.value ?? .infinity],
                                swing: maskFacing.map { max(-0.2, min(0.2, odometer.facing - $0)) } ?? 0, turnSign: scene.camera.flatMap { sign.seen(from: $0, pose: pose) },
                                laneCue: max(0, min(1, cue.value)), laneSide: cueSide, laneWidth: lanes.layout?.width ?? 3.5)
+            if let c = corner ?? corners.first, let e = exit(c) {
+                state.landing = (c.at, e.lane.right + Double(corner == c ? furtherIn : 0) * LaneMap.laneWidth * (c.angle < 0 ? 1 : -1))
+            }
+            return state
         }
         guard let lastFix else { return nil }
         let h = direction ?? 0

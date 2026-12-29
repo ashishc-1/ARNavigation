@@ -152,6 +152,11 @@ final class OverheadView: UIView {
             } else { along = max(along, state.along); pace = state.speed }
         }
         heard = now
+        // The arrow ends in the same lane as the band on the road.
+        if let l = state.landing {
+            if lanes[l.turn] == nil { lanes[l.turn] = Lane() }
+            lanes[l.turn]!.wishAfter = l.right
+        }
         let here = path.smoothed(at: along), o = Geo.offset(from: here, to: state.car), far = hypot(o.east, o.north)
         // Clearly away from the route the car is shown where it really is.
         let off = state.path == nil ? 1 : max(0, min(1, (far - 14) / 10))
@@ -235,7 +240,7 @@ final class OverheadView: UIView {
     private func lane(_ s: Double) -> CGPoint {
         guard let path else { return .zero }
         let p = point(path.smoothed(at: s)), aside = shift(s)
-        guard aside > 0.01 else { return p }
+        guard abs(aside) > 0.01 else { return p }
         let a = path.bearing(at: s) * .pi / 180
         return CGPoint(x: p.x + cos(a) * aside, y: p.y + sin(a) * aside)
     }

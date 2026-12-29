@@ -13,6 +13,8 @@ struct RoadPicture {
     let half: Double, count: Int
     /// How much each spot stands out from the road around it, as a share of the road's brightness. Row 0 is south.
     let paint: [Float], squares: [Float]
+    /// How yellow each spot is: grey road is not, yellow lines, dirt, dry grass and medians are.
+    private let tint: [Float]
     /// The lane of the new road, right of the map's line at the corner, and how much it slants off the map's way.
     /// `known` when the map leaves no doubt where it is.
     /// `more` lanes lie beyond it, further into the road.
@@ -26,14 +28,63 @@ struct RoadPicture {
         let n = Int(2 * half / Self.step)
         count = n
         // Yellow paint counts as bright, so blue is left out.
-        var bright = [Float](repeating: 0, count: n * n)
+        var bright = [Float](repeating: 0, count: n * n), tint = bright
         for r in 0..<n { for c in 0..<n {
             let q = colour((Double(c) + 0.5) * Self.step - half, (Double(r) + 0.5) * Self.step - half)
             bright[r * n + c] = min(q.x, q.y)
+            tint[r * n + c] = (q.x + q.y) / 2 - q.z
         } }
         paint = Self.stripes(bright, width: n, height: n)
         squares = paint.map { $0 * $0 }
+        self.tint = tint
         lane = Lane(right: RouteCorner.usualShift(corner.angle))
+    }
+
+    /// Metres from the left edge of a road to the middle of its leftmost lane.
+    static let halfLane = 1.9
+
+    /// The left edge of a road: in America always a yellow line, a kerb with a median behind it, or dirt, all yellower than the
+    /// road. A map's own line can lie metres beside the real lanes; this edge does not. `lane` is where the map has the leftmost
+    /// lane, one spot a metre. Returns how far right of it the edge lies halfway along (so mostly less than 0), and how much
+    /// further right with every metre.
+    func leftEdge(along lane: [(at: SIMD2<Double>, right: SIMD2<Double>)]) -> (right: Double, slant: Double)? {
+        guard lane.count >= 16 else { return nil }
+        let step = Self.step, reach = 50, wide = 2 * reach + 1, middle = Double(lane.count) / 2
+        // Colours across the road for every metre of it, summed up from the left for quick means.
+        var sums = [Float](repeating: 0, count: lane.count * (wide + 1))
+        for (i, l) in lane.enumerated() { for k in 0..<wide {
+            let p = l.at + l.right * (Double(k - reach) * step), c = Int((p.x + half) / step), r = Int((p.y + half) / step)
+            guard c >= 0, r >= 0, c < count, r < count else { return nil }
+            sums[i * (wide + 1) + k + 1] = sums[i * (wide + 1) + k] + tint[r * count + c]
+        } }
+        func mean(_ i: Int, _ a: Int, _ b: Int) -> Float { (sums[i * (wide + 1) + b] - sums[i * (wide + 1) + a]) / Float(b - a) }
+        // For every place the slant at which just outside is clearest yellower than just inside.
+        var best: [Int: (value: Float, slant: Double, step: Float)] = [:]
+        for t in -6...6 { for k in -32...3 {
+            let slant = Double(t) * 0.02
+            var sum: Float = 0, whole: Float = 0, hits = 0
+            for i in lane.indices {
+                let e = k + reach + Int((slant * (Double(i) - middle) / step).rounded())
+                guard e >= 4, e + 11 <= wide else { continue }
+                let d = mean(i, e - 4, e) - mean(i, e + 2, e + 11)
+                sum += max(-14, min(14, d))
+                whole += max(-14, min(80, d))
+                if d > 2 { hits += 1 }
+            }
+            let v = sum / Float(lane.count), w = whole / Float(lane.count)
+            guard v > 3, Double(hits) > 0.65 * Double(lane.count) else { continue }
+            if let b = best[k], (v, w) <= (b.value, b.step) { continue }
+            best[k] = (v, slant, w)
+        } }
+        // Of several, the one nearest to where the map would have it; a clear one counts more.
+        let peaks = best.filter { k, b in !best.contains { abs($0.key - k) < 5 && $0.value.value > b.value } }
+        func cost(_ k: Int, _ v: Float) -> Double { abs(Double(k) * step + Self.halfLane) - 0.12 * Double(min(v, 10)) }
+        guard let peak = peaks.min(by: { cost($0.key, $0.value.value) < cost($1.key, $1.value.value) }) else { return nil }
+        // Beside dirt or grass many places in a row look clear enough. The edge is where the step in colour is whole.
+        func around(_ side: Int) -> [Int] { Array(sequence(first: peak.key) { $0 + side }.prefix { abs($0 - peak.key) <= 12 && best[$0]?.value ?? 0 > peak.value.value * 0.9 }) }
+        let near = Set(around(-1) + around(1)), most = near.compactMap { best[$0]?.step }.max() ?? 0
+        let sharp = near.filter { best[$0]!.step > most * 0.97 }, slants = sharp.map { best[$0]!.slant }
+        return (Double(sharp.reduce(0, +)) / Double(sharp.count) * step, slants.reduce(0, +) / Double(slants.count))
     }
 
     /// Bright things too narrow to be cars, roofs or pavement: what is lost by wiping them out and filling back in.
@@ -81,10 +132,10 @@ struct PicturePlace {
     private(set) var car: SIMD2<Double>, turn: Double, sure = 0.0
     /// The middle of all places it may be, and how far they spread across the new road: what the turn's end depends on.
     private(set) var middle: SIMD2<Double>, spread = 99.0
-    /// How many looks in a row have found it in the same place.
+    /// How many looks in a row have found it equally far from the new road.
     private(set) var agreed = 0
-    var isTrusted: Bool { spread < 1.2 && agreed > 0 }
-
+    /// GPS is part of the guess, so the middle is worth more than GPS alone long before the place is certain.
+    var isTrusted: Bool { spread < 2.4 && agreed > 0 }
 
     init(_ picture: RoadPicture, car: SIMD2<Double>, turn: Double, here: SIMD2<Double>) {
         self.picture = picture
@@ -229,13 +280,17 @@ struct PicturePlace {
             side2 += pow(simd_dot(q - at, across), 2) * p
             if simd_length(q - at) < 1 { near += p; sum += q * p; way += Self.turns[k] * p }
         } }
-        agreed = simd_length(sum / near - car) < 1 && near / all > 0.5 ? agreed + 1 : 0
         car = sum / near
         turn = north + way / near
         sure = near / all
+        // Which lane of the old road the car is in may stay open: for the turn only the way to the new road counts.
+        agreed = abs(simd_dot(whole1 / all - middle, across)) < 1 ? agreed + 1 : 0
         middle = whole1 / all
         spread = max(0, side2 / all - pow(simd_dot(middle - at, across), 2)).squareRoot()
     }
+
+    /// A spot of the picture, metres east and north of its middle, in the odometer's frame.
+    func ground(_ spot: SIMD2<Double>) -> SIMD2<Double> { last + Self.rotate(spot - middle, -turn) }
 
     /// The new road's lane laid on the ground, in the odometer's frame.
     var road: (point: SIMD2<Double>, way: Double) {
