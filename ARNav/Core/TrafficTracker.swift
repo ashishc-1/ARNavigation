@@ -69,7 +69,7 @@ struct LanePlanner {
     mutating func reset() { self = LanePlanner() }
 
     mutating func update(time: Double, maneuver: Maneuver?, distance: Double, speed: Double,
-                         layout seen: LaneLayout?, traffic: TrafficTracker) {
+                         layout seen: LaneLayout?, traffic: TrafficTracker, turning: Int = 1) {
         var layout = seen
         if let l = seen, l.left > 0, traffic.isOncoming(lane: -1, layout: l) { leftClosedUntil = time + 10 }
         if time < leftClosedUntil { layout?.left = 0 }
@@ -84,7 +84,7 @@ struct LanePlanner {
             else if side < 0 ? l.left > 0 : l.right > 0 { tooLate = nil }
         }
         let late = tooLate.map { t in time - t.time < 20 && maneuver.map { abs($0.along - t.turn) < 1 } ?? false } ?? false
-        if !late, var turn = LaneAdvice.advise(for: maneuver, distance: distance, speed: speed, layout: layout,
+        if !late, var turn = LaneAdvice.advise(for: maneuver, distance: distance, speed: speed, layout: layout, turning: turning,
                                         stretch: advice?.reason == .turn ? 1.25 : 1) {
             // Mirror, signal, move: with less time than that before the turn, a move is not begun any more.
             if (turn.lanes ?? 0) > 0, (advice?.lanes ?? 0) == 0, distance < max(80, speed * 9) { turn.lanes = nil }

@@ -167,6 +167,7 @@ final class NavigationEngine: NSObject, ObservableObject, CLLocationManagerDeleg
         canAlign = true
         endReplay()
         tracker.end()
+        JunctionData.shared.stop()
         advice = nil
         light = .none
         route = nil
@@ -223,7 +224,15 @@ final class NavigationEngine: NSObject, ObservableObject, CLLocationManagerDeleg
         along = 0
         speed = 0
         lastAdvance = CACurrentMediaTime()
-        if !simulated { tracker.begin(active, at: now) }
+        if !simulated {
+            tracker.begin(active, at: now)
+            // Loading for an older route stops when a new one begins.
+            JunctionData.shared.load(tracker.turns, on: active.path) { [weak self] picture in
+                self?.tracker.pictures.append(picture)
+            } lanes: { [weak self] map in
+                self?.tracker.plan(with: map)
+            }
+        }
         phase = .navigating
         locationManager.allowsBackgroundLocationUpdates = !isDemo
         timer?.invalidate()
@@ -329,7 +338,8 @@ final class NavigationEngine: NSObject, ObservableObject, CLLocationManagerDeleg
         // Look along the whole route, to find where the road goes out of view.
         let path = simulated ? [] : tracker.state(pose: pose)?.points(wholeRoute: true) ?? []
         RoadWatcher.shared.watch(frame, pose: pose, focal: focal, facing: tracker.facing, straight: !simulated && tracker.isStraight,
-                                 reach: tracker.pitchReach, path: path, corner: simulated ? [] : tracker.cornerChoices(), time: now) { [weak self] reading in
+                                 reach: tracker.pitchReach, path: path, corner: simulated ? [] : tracker.cornerChoices(),
+                                 paint: !tracker.pictures.isEmpty, time: now) { [weak self] reading in
             guard let self, self.phase == .navigating, !self.simulated else { return }
             // A hand-set trim is part of the pose that was measured, so take it back out.
             var reading = reading
@@ -338,6 +348,9 @@ final class NavigationEngine: NSObject, ObservableObject, CLLocationManagerDeleg
             reading.carPitch = reading.carPitch.map { $0 - trim }
             reading.horizonPitch = reading.horizonPitch.map { $0 - trim }
             self.tracker.add(reading)
+            if let paint = self.tracker.paintToLay() {
+                JunctionData.shared.lay(paint) { [weak self] place in self?.tracker.add(place) }
+            }
             self.readings += 1
             if self.readings % 50 == 0 { NSLog("ARNav vision: %d frames read, last took %.0f ms", self.readings, RoadWatcher.shared.cost) }
             if self.light != self.tracker.signalNow { self.light = self.tracker.signalNow }

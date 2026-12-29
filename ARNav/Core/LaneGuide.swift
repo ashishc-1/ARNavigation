@@ -201,10 +201,12 @@ struct LaneAdvice: Equatable {
     /// About 25 seconds of warning, plus time for each lane to cross.
     static func lookahead(speed: Double, lanes: Int) -> Double { max(250, speed * (25 + 6 * Double(max(0, lanes - 1)))) }
 
+    /// `turning` is how many lanes, from that side, may turn there.
     static func advise(for maneuver: Maneuver?, distance: Double, speed: Double, layout: LaneLayout?,
-                       stretch: Double = 1) -> LaneAdvice? {
+                       turning: Int = 1, stretch: Double = 1) -> LaneAdvice? {
         guard let side = maneuver?.kind.side else { return nil }
-        let lanes = layout.flatMap { side < 0 ? ($0.leftKnown ? $0.left : nil) : ($0.rightKnown ? $0.right : nil) }
+        // Where the map says that several lanes turn, being in any of them will do.
+        let lanes = layout.flatMap { side < 0 ? ($0.leftKnown ? $0.left : nil) : ($0.rightKnown ? $0.right : nil) }.map { max(0, $0 - (turning - 1)) }
         // Across a solid line, or with too little road left, a lane change is no help any more.
         if layout.map({ side < 0 ? $0.leftBarred : $0.rightBarred }) ?? false { return nil }
         if let lanes, lanes > 0, distance < max(50, speed * 5) { return nil }

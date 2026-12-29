@@ -8,15 +8,31 @@ relied on while driving. So far it has been tested on recorded drives and in the
 
 ## How it works
 
-Everything runs on the device.
+All thinking is done on the device. For planning turns the app downloads facts about the junctions on the route, see below.
 
 | Part | What it does |
 |---|---|
 | comma.ai's driving model (openpilot 1.0, with 0.9.7 as a fallback) | sees the road and proposes a path, ten times a second |
 | Apple's DETR segmentation model | outlines vehicles, so the band ends behind them, and finds the car's own hood |
 | MapKit | the route: which way to go, never where exactly the road is |
+| `LaneMap` | how many lanes the roads at a junction have, which of them turn, and so which one a turn ends in |
+| `RoadPicture` | where the car is, to about half a metre: the paint the camera sees is matched with an aerial photo of the junction |
 | `GuidanceTracker` | puts it together: the model drives on open road; before a turn the route decides until the model takes the turn itself |
 | `RoadRenderer` (Metal) | lays the band, the line and the turn arrows on the road, lit by the video |
+
+### Planning a turn before getting there
+
+Once a route is chosen, `JunctionData` loads for every turn
+
+- an aerial photo from the US government's National Map (USDA/USGS, public domain; mainland US only), and
+- the lanes of the roads around it from [OpenStreetMap](https://www.openstreetmap.org/copyright), through public Overpass servers.
+
+With both, the way through the junction is planned as a whole while still approaching: which lane to come out in (a right turn ends in
+the rightmost lane, a left turn in the nearest left one), held still on the ground. Without them the app falls back to route and camera.
+
+**Privacy:** both services see which junctions you are heading for, though not who you are or where the trip begins and ends, unless that is
+near a turn. Answers are kept on the phone. "Photos and lanes of junctions" in the Demo menu switches it off and deletes them.
+The Overpass servers are run by volunteers for light use; an app with many users needs its own.
 
 The code to start with is [`ARNav/Core/GuidanceTracker.swift`](ARNav/Core/GuidanceTracker.swift).
 
@@ -46,5 +62,7 @@ A ready-made download of the converted files is planned. Until then the app buil
 MIT, see [LICENSE](LICENSE). The models and clips keep their own licences, listed above and in `ARNav/Resources/`.
 
 ## Thanks
+
+Lane data © OpenStreetMap contributors, [ODbL](https://opendatacommons.org/licenses/odbl/). Aerial photos: USDA/USGS, The National Map.
 
 To [comma.ai](https://comma.ai) for openpilot and comma2k19. This project is not connected with comma.ai, Apple or Tesla.

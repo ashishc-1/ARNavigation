@@ -33,6 +33,8 @@ struct RoadReading {
     var stopFaces: [Double] = []
     /// How far ahead the lane could be searched for them.
     var stopClear = 0.0
+    /// How much spots on the road just ahead stand out like paint: metres right of and ahead of the camera.
+    var paint: [(right: Double, ahead: Double, paint: Float)] = []
     /// Where the car's own hood begins in front of the driver: below the middle of the picture, for one metre of depth.
     var hood: Double?
     /// Pixels per radian of the frame the lamps were measured in.

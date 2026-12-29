@@ -46,7 +46,7 @@ final class RoadWatcher {
     }
 
     func watch(_ frame: CVPixelBuffer, pose: CameraPose, focal: Double, facing: Double, straight: Bool, reach: Int, path: [LinePoint],
-               corner: [(shift: Double, line: [LinePoint])], time: Double,
+               corner: [(shift: Double, line: [LinePoint])], paint: Bool = false, time: Double,
                done: @escaping @MainActor (RoadReading) -> Void) {
         guard !busy else { return }
         busy = true
@@ -60,7 +60,7 @@ final class RoadWatcher {
                 return
             }
             self.hood.add(mask)
-            let result = VisionService.read(frame, mask, pose: pose, focal: focal, straight: straight, reach: reach, hood: self.hood, path: path, corner: corner, settled: self.keeper.settle(mask, facing: facing, focal: focal / Double(CVPixelBufferGetWidth(frame))), time: time)
+            let result = VisionService.read(frame, mask, pose: pose, focal: focal, straight: straight, reach: reach, hood: self.hood, path: path, corner: corner, settled: self.keeper.settle(mask, facing: facing, focal: focal / Double(CVPixelBufferGetWidth(frame))), paint: paint, time: time)
             let texture = Self.texture(result.cover)
             let cost = (CACurrentMediaTime() - begun) * 1000
             DispatchQueue.main.async {

@@ -56,7 +56,7 @@ final class VisionService {
     /// Also returns the vehicle cover the renderer uses to hide the path behind cars.
     static func read(_ frame: CVPixelBuffer, _ mask: RoadMask, pose: CameraPose, focal: Double,
                      straight: Bool, reach: Int, hood: HoodLine, path: [LinePoint] = [],
-                     corner: [(shift: Double, line: [LinePoint])] = [], settled: RoadMask? = nil, time: Double) -> (reading: RoadReading, cover: [UInt8]) {
+                     corner: [(shift: Double, line: [LinePoint])] = [], settled: RoadMask? = nil, paint: Bool = false, time: Double) -> (reading: RoadReading, cover: [UInt8]) {
         let mask = mask.isBroken ? settled ?? mask : mask
         let size = CGSize(width: CVPixelBufferGetWidth(frame), height: CVPixelBufferGetHeight(frame))
         var projector = GroundProjector(viewSize: size, focal: focal, pose: pose)
@@ -72,6 +72,13 @@ final class VisionService {
                 let x = Int(p.x), y = Int(p.y)
                 guard x >= 0, y >= 0, x < w, y < h else { return nil }
                 return (Double(luma[y * ys + x]), Double(chroma[y / 2 * cs + x / 2 * 2]))
+            }
+            if paint {
+                reading.paint = PicturePlace.look(projector) { p in
+                    let x = Int(p.x), y = Int(p.y)
+                    guard x >= 0, y >= 0, x < w, y < h, let c = mask.label(p, in: size), RoadMask.isSurface(c) else { return .nan }
+                    return Float(luma[y * ys + x])
+                }
             }
             // Measured with the very angle the bar will be drawn with, so that the two meet in the picture.
             (reading.stopLines, reading.stopFaces, reading.stopClear) = StopLineReader.read(path, mask, projector) { p in

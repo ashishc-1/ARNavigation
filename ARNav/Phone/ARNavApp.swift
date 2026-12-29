@@ -31,6 +31,7 @@ struct ContentView: View {
     @ObservedObject private var driving = DrivingWatcher.shared
     @AppStorage("showSpeed") private var showSpeed = false
     @AppStorage(OverheadView.setting) private var showOverhead = true
+    @AppStorage(JunctionData.setting) private var junctionData = true
     @ObservedObject private var overhead = OverheadView.Place.shared
     @Environment(\.verticalSizeClass) private var height
 
@@ -57,6 +58,7 @@ struct ContentView: View {
         }
         .preferredColorScheme(.dark)
         .photosPicker(isPresented: $pickingVideo, selection: $pickedVideo, matching: .videos)
+        .onChange(of: junctionData) { _, on in if !on { JunctionData.forget() } }
         .onChange(of: pickedVideo) { _, item in
             guard let item else { return }
             importing = true
@@ -189,6 +191,10 @@ struct ContentView: View {
                     Button("Drawn road") { engine.startDemo() }
                     if CameraService.hasTestVideo { Button("Test video") { engine.startDemo(video: true) } }
                     Button("Choose video…") { pickingVideo = true }
+                    Section("Asks USGS and OpenStreetMap about the junctions on your route") {
+                        Toggle("Photos and lanes of junctions", isOn: $junctionData)
+                        Link("Lanes © OpenStreetMap contributors", destination: URL(string: "https://www.openstreetmap.org/copyright")!)
+                    }
                     Toggle("Show model speed", isOn: $showSpeed)
                 }
                 Spacer()
