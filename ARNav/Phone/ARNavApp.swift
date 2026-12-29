@@ -128,7 +128,8 @@ struct ContentView: View {
                 if let m = engine.maneuver {
                     Image(systemName: m.sign.name).font(.system(size: 30, weight: .bold)).scaleEffect(x: m.sign.mirrored ? -1 : 1)
                     VStack(alignment: .leading, spacing: 2) {
-                        Text(Format.distance(engine.distanceToManeuver)).font(.title2.bold()).monospacedDigit()
+                        // In the turn itself metres mean nothing any more.
+                        Text(engine.distanceToManeuver < 8 && m.kind != .arrive ? "Now" : Format.distance(engine.distanceToManeuver)).font(.title2.bold()).monospacedDigit()
                         Text(engine.message ?? m.signText).font(.subheadline).foregroundStyle(.white.opacity(0.8)).lineLimit(2)
                         if let (color, words) = lightLabel {
                             HStack(spacing: 6) { Circle().fill(color).frame(width: 10, height: 10); Text(words) }.font(.subheadline.bold())
@@ -143,6 +144,15 @@ struct ContentView: View {
             .padding(14)
             .background(.black.opacity(0.55), in: RoundedRectangle(cornerRadius: 18))
             Spacer(minLength: 0)
+            // Up here they are clear of the road, where in a turn the way runs out to the side.
+            HStack {
+                Button(engine.muted ? "Unmute" : "Mute",
+                       systemImage: engine.muted ? "speaker.slash.fill" : "speaker.wave.2.fill") { engine.muted.toggle() }
+                    .labelStyle(.iconOnly)
+                    .background(.black.opacity(0.55), in: Capsule())
+                Button("End", role: .destructive) { engine.stop() }.tint(.red).background(.black.opacity(0.55), in: Capsule())
+            }
+            .buttonStyle(.bordered)
         }
     }
 
@@ -171,10 +181,6 @@ struct ContentView: View {
                 .opacity(overhead.side < 0 && height == .compact ? 0 : 1)
                 .animation(.easeOut(duration: overhead.side < 0 ? 0.12 : 0.4), value: overhead.side)
                 Spacer()
-                Button(engine.muted ? "Unmute" : "Mute",
-                       systemImage: engine.muted ? "speaker.slash.fill" : "speaker.wave.2.fill") { engine.muted.toggle() }
-                    .labelStyle(.iconOnly)
-                    .background(.black.opacity(0.55), in: Capsule())
             } else {
                 Menu("Demo", systemImage: "play.fill") {
                     ForEach(Recording.bundled, id: \.title) { r in Button(r.title) { engine.startReplay(r) } }
@@ -188,7 +194,6 @@ struct ContentView: View {
                 Spacer()
             }
             if engine.canAlign { Button("Align", systemImage: "slider.horizontal.3") { calibrating.toggle() } }
-            if busy { Button("End", role: .destructive) { engine.stop() }.tint(.red).background(.black.opacity(0.55), in: Capsule()) }
         }
         .buttonStyle(.bordered)
         .padding(busy ? 0 : 12)
