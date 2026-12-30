@@ -94,7 +94,7 @@ final class SignTests: XCTestCase {
             // Driving on, turning, nodding and rolling, and drawn with a pose that is wrong in its own way.
             let t = Double(i) / 40, camera = CameraPlace(at: [t, 18 * t, 1.3 + 0.1 * t], facing: -0.3 * t, pitch: 0.03 * sin(9 * t), roll: 0.04 * t)
             let pose = CameraPose(height: 1.2, pitch: -0.02 * t, roll: -0.05 * t)
-            sign.ease(wanted: true, from: camera, edge: 0.9, vehicles: [], dt: 0.05)
+            sign.ease(wanted: true, from: camera, edge: (0.9, 0.9), vehicles: [], dt: 0.05)
             guard i > 25 else { continue }
             let s = try XCTUnwrap(sign.seen(from: camera, pose: pose)), drawn = GroundProjector(viewSize: .init(width: 1000, height: 600), focal: 800, pose: pose)
             let p = try XCTUnwrap(drawn.project(right: s.x, forward: s.y, up: s.z)), c = camera.view([0, 35, 0])
@@ -107,7 +107,7 @@ final class SignTests: XCTestCase {
         var sign = stood(CameraPlace(at: [0, 0, 1.3], facing: 0, pitch: 0, roll: 0)), last = 1.0
         for i in 0..<120 {
             let camera = CameraPlace(at: [0, min(15, Double(i) * 0.3), 1.3], facing: -max(0, Double(i) - 50) * 0.025, pitch: 0, roll: 0)
-            sign.ease(wanted: true, from: camera, edge: 0.62, vehicles: [], dt: 0.05)
+            sign.ease(wanted: true, from: camera, edge: (0.62, 0.62), vehicles: [], dt: 0.05)
             let c = camera.view([0, 35, 0]), shown = sign.seen(from: camera, pose: CameraPose(height: 1.3))?.strength ?? 0
             if (abs(c.x) + SignAnchor.half) / c.z < 0.62 { last = shown } else { XCTAssertLessThan(shown, 0.25); break }
         }
@@ -118,7 +118,7 @@ final class SignTests: XCTestCase {
         let start = CameraPlace(at: [0, 0, 1.3], facing: 0, pitch: 0, roll: 0), pose = CameraPose(height: 1.3)
         func shown(_ s: SignAnchor) throws -> TurnSign {
             var s = s
-            for _ in 0..<40 { s.ease(wanted: true, from: start, edge: 0.6, vehicles: [], dt: 0.05) }
+            for _ in 0..<40 { s.ease(wanted: true, from: start, edge: (0.6, 0.6), vehicles: [], dt: 0.05) }
             return try XCTUnwrap(s.seen(from: start, pose: pose))
         }
         XCTAssertEqual(try shown(stood(start)).x, 0, accuracy: 0.01)

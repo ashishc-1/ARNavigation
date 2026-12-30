@@ -121,8 +121,8 @@ enum SignSpot {
     /// `way` is the way driven from the car on, one spot a metre, metres right and ahead. `side` is -1 or 1, `turn` the degrees
     /// still to go. `open` says how surely a spot is beside the road. `kept` is the choice so far, left only for a plainly better one.
     /// `road` is how much road the camera sees right there, where it can tell. `trust` is how much `open` is worth, 0 to 1: less
-    /// while it is not clear where on the photo the car is. `view` is how far to the side the driver's screen reaches, in radians.
-    static func choose(_ way: [SIMD2<Double>], side: Int, open: (SIMD2<Double>) -> Double, road: (SIMD2<Double>) -> Double? = { _ in nil }, trust: Double = 1, view: Double = 0.57, kept: SIMD2<Double>? = nil) -> Choice? {
+    /// while it is not clear where on the photo the car is. `view` is how far to the left and the right the driver's screen reaches, in radians.
+    static func choose(_ way: [SIMD2<Double>], side: Int, open: (SIMD2<Double>) -> Double, road: (SIMD2<Double>) -> Double? = { _ in nil }, trust: Double = 1, view: (left: Double, right: Double) = (0.57, 0.57), kept: SIMD2<Double>? = nil) -> Choice? {
         guard way.count > 12 else { return nil }
         func heading(_ i: Int) -> Double { let a = way[max(0, i - 1)], b = way[min(way.count - 1, i + 1)]; return atan2(b.x - a.x, b.y - a.y) }
         // How far round it has come at every metre, toward the side it turns to.
@@ -131,10 +131,11 @@ enum SignSpot {
         guard let (begin, end) = bend(round) else { return nil }
         let most = round[end] - round[begin]
         guard most > 0.35, let middle = round.indices.first(where: { $0 > begin && round[$0] - round[begin] > min(0.4, most * 0.3) }) else { return nil }
-        // Where the driver looks at it from: some way back, and shortly before the wheel is turned.
+        // Where the driver looks at it from: some way back, and shortly before the wheel is turned. `wide` is how much of the screen's
+        // reach to a side is still good from there.
         let eyes = [(back: 32, wide: 0.46), (18, 0.61), (5, 0.83)].compactMap { e -> (at: SIMD2<Double>, way: Double, wide: Double)? in
-            begin - e.back >= 0 ? (way[begin - e.back], heading(begin - e.back), e.wide * view) : nil
-        } + (begin < 18 ? [(way[0], heading(0), 0.67 * view)] : [])
+            begin - e.back >= 0 ? (way[begin - e.back], heading(begin - e.back), e.wide) : nil
+        } + (begin < 18 ? [(way[0], heading(0), 0.67)] : [])
         let eye = way[max(0, begin - 20)], turning = way[begin], stretch = Array(way[0..<min(way.count, end + 30)])
         var best: Choice?
         func weigh(_ p: SIMD2<Double>) -> Choice? {
@@ -150,10 +151,10 @@ enum SignSpot {
             guard far > 9 else { return nil }
             var cost = 0.0
             for e in eyes {
-                let d = p - e.at, a = remainder(atan2(d.x, d.y) - e.way, 2 * .pi)
-                if abs(a) > max(e.wide * 1.2, 0.45) { return nil }
+                let d = p - e.at, a = remainder(atan2(d.x, d.y) - e.way, 2 * .pi), view = a < 0 ? view.left : view.right, wide = e.wide * view
+                if abs(a) > max(wide * 1.2, 0.45) { return nil }
                 // Far to the side it costs, more so where not all of it would be on the screen, but off the road comes first.
-                cost += min(1.3, pow(a / e.wide, 2)) + min(1.5, max(0, abs(a) + 2.6 / simd_length(d) - view) / 0.05)
+                cost += min(1.3, pow(a / wide, 2)) + min(1.5, max(0, abs(a) + 2.6 / simd_length(d) - view) / 0.05)
             }
             // Square to where it is looked at from, for the most part.
             let look = p - eye, face = atan2(look.x, look.y), across = SIMD2(cos(face), -sin(face)), deep = SIMD2(sin(face), cos(face))

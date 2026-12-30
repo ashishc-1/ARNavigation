@@ -103,8 +103,8 @@ struct SignAnchor {
     }
 
     /// Fades them in where they stand, and out before the car gets to them, turns away from them or loses sight of them.
-    /// `edge` is half the width of the picture at one metre.
-    mutating func ease(wanted: Bool, from camera: CameraPlace, edge: Double, vehicles: [SIMD2<Double>], dt: Double) {
+    /// `edge` is how far the screen reaches to the left and the right, at one metre.
+    mutating func ease(wanted: Bool, from camera: CameraPlace, edge: (left: Double, right: Double), vehicles: [SIMD2<Double>], dt: Double) {
         guard stands, dt > 0 else { return }
         let c = camera.view(foot), x = c.z > 1 ? c.x / c.z : 9
         slide += ((x - place) / dt - slide) * (1 - exp(-dt / 0.12))
@@ -112,7 +112,9 @@ struct SignAnchor {
         // Where they will be when they have faded. Once out on the side they do not come back for a small swerve.
         // To come in, or back in, they have to stay for a while: swept past while the car swings round, they would only flash by.
         let ahead = shown.value > 0.3 ? 0.3 : 1.2
-        let soon = max(abs(x), abs(x + slide * ahead)) + Self.half / max(1, c.z), clear = wanted && c.z > 9 && soon < edge * (shown.value > 0.3 ? 1 : 0.95)
+        let wide = Self.half / max(1, c.z), room = shown.value > 0.3 ? 1 : 0.95
+        let inside = max(x, x + slide * ahead) + wide < edge.right * room && min(x, x + slide * ahead) - wide > -edge.left * room
+        let clear = wanted && c.z > 9 && inside
         shown.move(to: clear ? 1 : 0, time: clear ? 0.45 : 0.22, dt: dt)
         let see = open(camera, vehicles)
         posts.left.move(to: see.left ? 1 : 0, time: see.left ? 0.12 : 0.2, dt: dt)

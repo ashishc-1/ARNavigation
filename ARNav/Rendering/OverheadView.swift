@@ -468,6 +468,15 @@ final class OverheadView: UIView {
 
     // MARK: Looks
 
+    /// How much of the view is left beside the panel at the height of the horizon, where signs stand: the lowest and the highest x. It
+    /// comes in for every turn, on the outside of it, so that is asked for ahead of time. Upright it sits below them.
+    static func free(in area: CGRect, view: CGRect, safe: UIEdgeInsets, turn: Int, carPlay: Bool) -> ClosedRange<CGFloat> {
+        guard isOn, turn != 0 else { return view.minX...view.maxX }
+        let box = box(in: area, safe: safe, side: carPlay ? 1 : -turn, carPlay: carPlay)
+        guard box.minY < view.midY else { return view.minX...view.maxX }
+        return box.midX < view.midX ? min(box.maxX, view.midX)...view.maxX : view.minX...max(box.minX, view.midX)
+    }
+
     /// Where the panel sits. Upright the phone leaves little beside the line, so there it is slim. On the right it stays above the buttons; on the left it stands under the banner, where the
     /// arrival time steps aside for it. On a CarPlay screen the system's own panels are on the left.
     static func box(in area: CGRect, safe: UIEdgeInsets, side: Int, carPlay: Bool) -> CGRect {

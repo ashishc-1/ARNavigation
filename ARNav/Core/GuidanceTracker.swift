@@ -325,9 +325,15 @@ struct GuidanceTracker {
     /// The pose the last picture was drawn with, half its width at one metre, and its height as a share of its width.
     private var drawn: (pose: CameraPose, half: Double, shape: Double)?
     private var looked = -Double.infinity
-    /// Half the width of what the screen shows of the picture, at one metre. A phone held upright shows only its middle.
-    var window: Double?
-    private var edge: Double { min(drawn?.half ?? 0.6, window ?? .infinity) }
+    /// How far to the left and the right the screen shows the picture, at one metre, with nothing in front of it. A phone held
+    /// upright shows only its middle.
+    var window: (left: Double, right: Double)?
+    private var edge: (left: Double, right: Double) {
+        let half = drawn?.half ?? 0.6
+        return (min(half, window?.left ?? half), min(half, window?.right ?? half))
+    }
+    /// The side the next turn goes to, -1 or 1, once it is near enough to get a sign; else 0.
+    var turnAhead: Int { corner.map { $0.start - along < 130 ? $0.angle < 0 ? -1 : 1 : 0 } ?? 0 }
     private var seenHeight: Double?
     /// Place along the route where guidance stops: the pin, or where the map leaves the road to reach it.
     private var finish = Double.infinity
@@ -1035,7 +1041,7 @@ struct GuidanceTracker {
             return same
         }
         let what = ground!.what
-        let best = SignSpot.choose(line.points, side: c.angle < 0 ? -1 : 1, open: { what.open(at: car + PicturePlace.rotate($0, turn)) }, road: pavedSeen, trust: known == nil ? 0.4 : 1, view: atan(edge),
+        let best = SignSpot.choose(line.points, side: c.angle < 0 ? -1 : 1, open: { what.open(at: car + PicturePlace.rotate($0, turn)) }, road: pavedSeen, trust: known == nil ? 0.4 : 1, view: (atan(edge.left), atan(edge.right)),
                                    kept: spot.map { PicturePlace.rotate($0 - car, -turn) })
         spot = best.map { car + PicturePlace.rotate($0.place, turn) }
         choice = best.map { ($0, clock, $0.face + turn) }

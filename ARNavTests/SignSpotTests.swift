@@ -95,6 +95,24 @@ final class SignSpotTests: XCTestCase {
         XCTAssertFalse(paved(spot.place.x, spot.place.y), "\(spot.place)")
     }
 
+    func testNothingStandsBehindTheSmallMap() throws {
+        // The map from above takes up most of the right side: a sign for a left turn keeps to what is left, where it can.
+        let c = try corner(-1), open = ground(c, photo(c), try map()), way = way(-1)
+        let plain = try XCTUnwrap(SignSpot.choose(way, side: -1, open: open)), spot = try XCTUnwrap(SignSpot.choose(way, side: -1, open: open, view: (0.57, 0.12)))
+        XCTAssertLessThan(spot.place.x, plain.place.x + 0.6)
+        XCTAssertFalse(paved(spot.place.x, spot.place.y))
+        // And what gets behind it fades, while the other side is still free.
+        let camera = CameraPlace(at: [0, 0, 1.3], facing: 0, pitch: 0, roll: 0), pose = CameraPose(height: 1.3)
+        func shown(_ x: Double) -> Double {
+            var sign = SignAnchor()
+            XCTAssertTrue(sign.stand(.init(place: [x, 30, 0], face: 0, side: -1, left: 20), from: camera, pose: pose, seeing: true, vehicles: [], lamps: []))
+            for _ in 0..<40 { sign.ease(wanted: true, from: camera, edge: (0.6, 0.25), vehicles: [], dt: 0.05) }
+            return sign.seen(from: camera, pose: pose)?.strength ?? 0
+        }
+        XCTAssertGreaterThan(shown(-9), 0.9)
+        XCTAssertEqual(shown(9), 0)
+    }
+
     func testTheTurnBeginsWhereItBegins() throws {
         // Ten degrees over a long stretch, and only then the turn.
         var round = [0.0]
