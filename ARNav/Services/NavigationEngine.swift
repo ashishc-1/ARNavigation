@@ -288,6 +288,15 @@ final class NavigationEngine: NSObject, ObservableObject, CLLocationManagerDeleg
 
     /// The drawn-road and own-video demos move at a made-up speed; everything else is tracked from sensors.
     private var simulated: Bool { isDemo && replay == nil }
+
+    /// A view tells how wide a part of the picture it has room for: half of it, at one metre. The car's own screen decides, where
+    /// there is one: that is where the driver looks.
+    func shows(half: Double, inCar: Bool) {
+        let now = CACurrentMediaTime()
+        if inCar { shownInCar = now } else if now - shownInCar < 1 { return }
+        tracker.window = half
+    }
+    private var shownInCar = -Double.infinity
     /// The moment the picture on screen was taken. The camera hands over frames a little late, so this lags the
     /// clock, and sensor readings wait until the picture has caught up with them.
     private var now: Double {

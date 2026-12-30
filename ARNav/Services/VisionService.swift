@@ -87,6 +87,7 @@ final class VisionService {
             }
         }
         reading.time = time
+        reading.view = RoadView(mask: settled ?? mask, projector: projector)
         if let p = reading.pitch { projector.pose.pitch = p }
         reading.exitShift = RoadReader.chooseCorner(corner, mask, projector)
         reading.focal = focal

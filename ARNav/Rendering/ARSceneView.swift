@@ -86,6 +86,7 @@ final class ARSceneView: UIView, MTKViewDelegate {
             let focal = drawnRoad
                 ? Double(bounds.width) / 2 / tan(32 * .pi / 180)
                 : GroundProjector.focal(fieldOfView: fov, buffer: camera.bufferSize, view: bounds.size)
+            engine.shows(half: Double(bounds.width) / 2 / focal, inCar: traitCollection.userInterfaceIdiom == .carPlay)
             return RoadScene(state: state, projector: GroundProjector(viewSize: bounds.size, focal: focal, pose: state.pose))
         }
         backdrop.scene = drawnRoad ? scene : nil

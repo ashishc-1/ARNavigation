@@ -3,6 +3,8 @@ import SwiftUI
 
 @main
 struct ARNavApp: App {
+    init() { ModelCache.tidy() }
+
     var body: some Scene {
         WindowGroup {
             ContentView()

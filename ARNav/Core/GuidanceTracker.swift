@@ -325,6 +325,9 @@ struct GuidanceTracker {
     /// The pose the last picture was drawn with, half its width at one metre, and its height as a share of its width.
     private var drawn: (pose: CameraPose, half: Double, shape: Double)?
     private var looked = -Double.infinity
+    /// Half the width of what the screen shows of the picture, at one metre. A phone held upright shows only its middle.
+    var window: Double?
+    private var edge: Double { min(drawn?.half ?? 0.6, window ?? .infinity) }
     private var seenHeight: Double?
     /// Place along the route where guidance stops: the pin, or where the map leaves the road to reach it.
     private var finish = Double.infinity
@@ -370,6 +373,7 @@ struct GuidanceTracker {
         // With a new route on the way, what the camera has seen of the road stays true.
         let going = isLost
         book = nil
+        laneSaid = nil
         sense.reset()
         road = nil
         saw = [0, 0]
@@ -395,6 +399,8 @@ struct GuidanceTracker {
         turnedAt = -.infinity
         entered = nil
         signed = nil
+        choice = nil
+        roadView = nil
         sign.reset()
         if going { return }
         sight = .infinity
@@ -542,6 +548,7 @@ struct GuidanceTracker {
         }
         traffic.add(r.vehicles, ownSpeed: speed, at: r.time)
         note(r.outlines, at: r.time)
+        if let v = r.view { roadView = (v, r.time) }
         if let h = r.hood { hoodAt = h }
         lampsAt = (r.lamps.map { SIMD2(($0.x - r.middle) / r.focal, (r.middle * (drawn?.shape ?? 0.75) - $0.y) / r.focal) }, odometer.frame(at: r.time).facing, r.time)
         if let near = r.vehicles.filter({ abs($0.x) < 1.4 && $0.distance > 2 }).map(\.distance).min() { tail = (odometer.frame(at: r.time).gone + near, r.time) }
@@ -721,6 +728,7 @@ struct GuidanceTracker {
 
     /// Keeps the car's place on the picture of the junction ahead, and hands out the paint in view to be laid on it.
     private mutating func findOnPicture(_ r: RoadReading) {
+        noteLane()
         func inside(_ c: RouteCorner?) -> (picture: RoadPicture, at: (car: SIMD2<Double>, sure: simd_double2x2, turn: Double))? {
             guard let c, let picture = pictures.first(where: { $0.corner == c }), let at = onPicture(c), max(abs(at.car.x), abs(at.car.y)) < picture.half - 12 else { return nil }
             return (picture, at)
@@ -755,11 +763,33 @@ struct GuidanceTracker {
     /// GPS is off changes slowly: 20 seconds and a turn after a photo has shown it, GPS put right by it is off half as much.
     private var bestPlace: (at: CLLocationCoordinate2D, sure: simd_double2x2)? {
         guard let car = placed else { return nil }
-        let plain = simd_double2x2(diagonal: SIMD2(repeating: 1 / (PicturePlace.gps * PicturePlace.gps)))
-        guard let k = known, let gps = position else { return (car, plain) }
-        let better = (k.spreads + simd_double2x2(diagonal: SIMD2(repeating: 0.16 + 0.03 * max(0, clock - k.time)))).inverse
-        let there = Geo.offset(from: car, to: gps), both = plain + better, move = both.inverse * (better * (SIMD2(there.east, there.north) + k.off))
+        var both = simd_double2x2(diagonal: SIMD2(repeating: 1 / (PicturePlace.gps * PicturePlace.gps))), pull = SIMD2<Double>.zero
+        if let k = known, let gps = position {
+            let better = (k.spreads + simd_double2x2(diagonal: SIMD2(repeating: 0.16 + 0.03 * max(0, clock - k.time)))).inverse
+            let there = Geo.offset(from: car, to: gps)
+            both += better
+            pull += better * (SIMD2(there.east, there.north) + k.off)
+        }
+        // Which lane it is in, and so its place across the road, the lanes on the photos of the road show best.
+        if let l = laneSaid, odometer.gone - l.gone < 60 {
+            let sure = 1 / pow(1.2 + 0.04 * (odometer.gone - l.gone), 2)
+            both += simd_double2x2(l.across * l.across.x, l.across * l.across.y) * sure
+            pull += l.across * (l.off * sure)
+        }
+        let move = both.inverse * pull
         return (Geo.coordinate(from: car, east: move.x, north: move.y), both)
+    }
+
+    /// How far to the side of its place by GPS and map the lanes last showed the car to be, metres along `across`, and where that was.
+    /// What GPS is off changes slowly, so this holds on for a while: at a light, or once the car is turning.
+    private var laneSaid: (off: Double, across: SIMD2<Double>, gone: Double)?
+
+    private mutating func noteLane() {
+        guard sense.chance > 0.8, let path = route?.path, book?[along] != nil, clock - readAt < 1, let h = direction, let car = placed else { return }
+        let way = path.bearing(at: along, span: 12)
+        guard abs(Geo.wrap180(h - way)) < 12, abs(Geo.wrap180(path.bearing(at: along + 10, span: 8) - way)) < 8 else { return }
+        let b = way * .pi / 180, v = SIMD2(cos(b), -sin(b)), o = Geo.offset(from: car, to: path.coordinate(at: along))
+        laneSaid = (simd_dot(v, SIMD2(o.east, o.north)) + sense.place, v, odometer.gone)
     }
 
     /// Reads off the photo how far off GPS is.
@@ -955,6 +985,76 @@ struct GuidanceTracker {
         return signals.light
     }
 
+    /// What lies round the junction ahead, what that was read from, and the place its sign has or is to have, on the photo.
+    private var ground: (corner: RouteCorner, from: Int, what: SignGround)?, spot: SIMD2<Double>?
+    /// The last choice, when it was made, and which way the sign's back points against north.
+    private var choice: (what: SignSpot.Choice, time: Double, north: Double)?
+    /// Whether the car's place on the photo was clear when the sign was stood up.
+    private var spotIsSure = false
+    /// What the camera saw last.
+    private var roadView: (view: RoadView, time: Double)?
+
+    /// Where the photo of the junction shows the car, which way it faces there, and how far off that may be, any way.
+    private func onSignPhoto(_ c: RouteCorner) -> (car: SIMD2<Double>, turn: Double, off: Double)? {
+        guard let on = onPicture, on.picture.corner == c, on.agreed >= 3 else { return nil }
+        let s = on.spreads, half = (s[0][0] + s[1][1]) / 2, off = (half + (pow((s[0][0] - s[1][1]) / 2, 2) + s[0][1] * s[0][1]).squareRoot()).squareRoot()
+        guard off < 2, let guess = onPicture(c)?.car, simd_length(on.middle - guess) < 7 else { return nil }
+        // Paint looks much the same from one lane to the next: where the lanes say otherwise, one of the two is wrong.
+        if sense.chance > 0.5, book?[along] != nil, let path = route?.path, let h = direction, abs(Geo.wrap180(h - path.bearing(at: along, span: 12))) < 12 {
+            let b = path.bearing(at: along, span: 12) * .pi / 180, v = SIMD2(cos(b), -sin(b)), o = Geo.offset(from: c.exitPoint, to: path.coordinate(at: along))
+            guard abs(simd_dot(v, on.middle - SIMD2(o.east, o.north)) - sense.place) < 3.5 else { return nil }
+        }
+        return (on.middle, odometer.facing + on.turn, off)
+    }
+
+    /// How much of the ground at a place, metres right of and ahead of the car, the camera sees to be road.
+    private func pavedSeen(_ p: SIMD2<Double>) -> Double? {
+        guard let v = roadView, clock - v.time < 0.6 else { return nil }
+        let q = odometer.frame(at: v.time).view(odometer.frame.ground(p))
+        return q.y > 6 ? v.view.road(at: SIMD3(q.x, q.y, profile.height(at: simd_length(q)))) : nil
+    }
+
+    /// Where the sign for a turn belongs, metres right of and ahead of the car.
+    private mutating func signPlace(_ c: RouteCorner, _ line: RoadLine, _ h: Double) -> SignSpot.Choice? {
+        guard c.start - along < 130, let path = route?.path, let guess = onPicture(c) else { return nil }
+        let picture = pictures.first { $0.corner == c }, from = (picture == nil ? 0 : 1) + (map == nil ? 0 : 2)
+        if ground?.corner != c { spot = nil; choice = nil }
+        if ground?.corner != c || ground?.from != from {
+            let way = stride(from: max(0, c.start - 70), through: min(path.length, c.end + 70), by: 4).map { s -> SIMD2<Double> in let o = Geo.offset(from: c.exitPoint, to: path.coordinate(at: s)); return [o.east, o.north] }
+            ground = (c, from, SignGround(picture, map: map, route: way, corner: c))
+            choice = nil
+        }
+        // From the car to the photo and back.
+        let known = onSignPhoto(c), car = known?.car ?? guess.car, turn = known?.turn ?? h * .pi / 180
+        // A few times a second is plenty, and in between it stays where it is on the photo.
+        if let choice, let spot, clock - choice.time < 0.15 {
+            var same = choice.what
+            same.place = PicturePlace.rotate(spot - car, -turn)
+            same.face = choice.north - turn
+            same.begin -= pace * (clock - choice.time)
+            return same
+        }
+        let what = ground!.what
+        let best = SignSpot.choose(line.points, side: c.angle < 0 ? -1 : 1, open: { what.open(at: car + PicturePlace.rotate($0, turn)) }, road: pavedSeen, trust: known == nil ? 0.4 : 1, view: atan(edge),
+                                   kept: spot.map { PicturePlace.rotate($0 - car, -turn) })
+        spot = best.map { car + PicturePlace.rotate($0.place, turn) }
+        choice = best.map { ($0, clock, $0.face + turn) }
+        return best
+    }
+
+    /// Holds the sign to its place on the photo while the car drives up to it.
+    private mutating func holdSign(_ c: RouteCorner, _ camera: CameraPlace, _ view: CameraPose, _ dt: Double) {
+        guard let (car, turn, off) = onSignPhoto(c), let what = ground?.what else { return }
+        if !spotIsSure {
+            // Only now is it clear where on the photo it stands. If that is beside the road, there it stays.
+            spotIsSure = true
+            let q = sign.place(from: camera, pose: view), here = car + PicturePlace.rotate(SIMD2(q.x, q.y), turn)
+            if what.open(at: here) > 0.5 { spot = here }
+        }
+        guard let spot else { return }
+        sign.settle(to: PicturePlace.rotate(spot - car, -turn), off: max(0.4, off), from: camera, pose: view, dt: dt)
+    }
+
     /// Works out where to stop for the junction ahead, how far the line may run, and where the turn arrows go.
     private mutating func approach(_ line: RoadLine, _ h: Double, _ dt: Double) {
         let gone = odometer.gone, turn = turning
@@ -1002,20 +1102,21 @@ struct GuidanceTracker {
         let view = drawn?.pose ?? pose(height: 1.3)
         if scene.camera == nil { scene.start(pose: view, facing: odometer.facing) }
         wish = nil
-        if let turn, let camera = scene.camera, !sign.stands, turn.corner != signed, let curve = turnCurve(turn.corner, heading: h) {
-            // On the far side of the junction, straight in front of the driver, where a real sign for a sharp bend
-            // would stand, square to the old road and turned a little toward the new one.
-            let left = turn.left * .pi / 180, start = curve.lead > 0 ? line.at(curve.lead) : .zero
-            // The roads of a hairpin only cross far beyond the junction, if at all: there its own beginning counts.
-            let sharp = turn.corner.hairpin && !turn.corner.around
-            let across = sharp ? min(curve.ahead, max(4, curve.ahead - RouteCorner.tangent(for: turn.corner.angle)) + 20) : curve.ahead
-            let spot = start + curve.ray * (across + 5) + SIMD2(sin(left), cos(left)) * 1.5
-            let w = SignAnchor.Wish(place: SIMD3(spot.x, spot.y, profile.height(at: simd_length(spot))), face: (Geo.wrap180(turn.corner.entry - h) + turn.corner.angle * 0.15) * .pi / 180,
-                                    side: turn.side, left: across + curve.lead - (sharp ? 6 : 0), bent: turn.corner.hairpin, early: pace * 8)
-            wish = w
-            if sign.stand(w, from: camera, pose: view, seeing: clock - looked < 0.5, vehicles: around, lamps: lit) { signed = turn.corner }
-        }
-        if let camera = scene.camera { sign.ease(wanted: turn != nil, from: camera, edge: drawn?.half ?? 0.6, vehicles: around, dt: dt) }
+        if let turn, let camera = scene.camera, !sign.stands, turn.corner != signed {
+            // Beside the road just beyond the turn, where photo and map show that nobody drives.
+            if let at = signPlace(turn.corner, line, h) {
+                let p = at.place, north = choice?.north ?? 0, across = SIMD2(cos(north), -sin(north))
+                // The photo has shown where the car is, or at least the camera sees that there is no road right there.
+                let sure = onSignPhoto(turn.corner) != nil, far = sure ? 62.0 : pavedSeen(p).map { $0 < 0.2 } ?? false ? 45 : 32
+                wish = SignAnchor.Wish(place: SIMD3(p.x, p.y, profile.height(at: simd_length(p))), face: at.face, side: turn.side, left: at.begin + 12, bent: turn.corner.hairpin, early: pace * 8, far: far,
+                                       sides: SignAnchor.sides.filter { off in off == 0 || spot.map { ground!.what.open(at: $0 + across * off) > 0.6 } ?? false })
+            }
+            if let w = wish, sign.stand(w, from: camera, pose: view, seeing: clock - looked < 0.5, vehicles: around, lamps: lit) {
+                signed = turn.corner
+                spotIsSure = onSignPhoto(turn.corner) != nil
+            }
+        } else if let turn, let camera = scene.camera, sign.stands, turn.corner == signed { holdSign(turn.corner, camera, view, dt) }
+        if let camera = scene.camera { sign.ease(wanted: turn != nil, from: camera, edge: edge, vehicles: around, dt: dt) }
 
         // Red and yellow both mean stopping here. The line keeps its colour: the bar says where, and what lies beyond
         // waits faintly until the light turns.

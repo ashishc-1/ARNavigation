@@ -41,6 +41,13 @@ struct RoadPicture {
         lane = Lane(right: RouteCorner.usualShift(corner.angle))
     }
 
+    /// How bright and how yellow a spot is, by metres east and north of the picture's middle. Nil outside it.
+    func colour(at p: SIMD2<Double>) -> (bright: Float, tint: Float)? {
+        let c = Int((p.x + half) / Self.step), r = Int((p.y + half) / Self.step)
+        guard p.x > -half, p.y > -half, c < count, r < count else { return nil }
+        return (bright[r * count + c], tint[r * count + c])
+    }
+
     /// Metres from the edge of a road to the middle of the lane beside it.
     static let halfLane = 1.9
 

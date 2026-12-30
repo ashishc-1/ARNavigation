@@ -16,6 +16,7 @@ All thinking is done on the device. For planning turns the app downloads facts a
 | Apple's DETR segmentation model | outlines vehicles, so the band ends behind them, and finds the car's own hood |
 | MapKit | the route: which way to go, never where exactly the road is |
 | `LaneBook`, `LaneSense` | the lanes along the whole route, read from aerial photos, and which of them the car is in |
+| `SignSpot`, `SignAnchor` | where a turn's sign stands: beside the road just past the turn, picked from photo, map and camera, and then fixed there |
 | `LaneMap` | how many lanes the roads at a junction have, which of them turn, and so which one a turn ends in |
 | `RoadPicture` | where the car is, to about half a metre: the paint the camera sees is matched with an aerial photo of the junction |
 | `GuidanceTracker` | puts it together: the model drives on open road; before a turn the route decides until the model takes the turn itself |

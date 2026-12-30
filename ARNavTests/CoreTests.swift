@@ -762,7 +762,8 @@ final class CoreTests: XCTestCase {
             XCTAssertLessThan(last.x, -5)
             let sign = try XCTUnwrap(s.turnSign)
             XCTAssertEqual(sign.side, -1)
-            XCTAssertGreaterThan(sign.strength, 0.9)
+            // With neither photo nor map it is stood up late, and is only just coming in.
+            XCTAssertGreaterThan(sign.strength, 0.5)
         }
         XCTAssertGreaterThan(red.hold, 0.95)
         XCTAssertGreaterThan(red.bar, 0.95)

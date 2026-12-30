@@ -37,6 +37,8 @@ struct RoadReading {
     var paint: [(right: Double, ahead: Double, paint: Float)] = []
     /// Where the car's own hood begins in front of the driver: below the middle of the picture, for one metre of depth.
     var hood: Double?
+    /// The picture's own word on what is road, for places picked later.
+    var view: RoadView?
     /// Pixels per radian of the frame the lamps were measured in.
     var focal = 900.0
     /// Column of the frame that lies straight ahead of the camera.
@@ -126,6 +128,28 @@ struct RoadMask {
         let x = Int(p.x / size.width * CGFloat(Self.side)), y = Int(p.y / size.height * CGFloat(Self.side))
         guard x >= 0, y >= 0, x < Self.side, y < Self.side else { return nil }
         return labels[y * Self.side + x]
+    }
+}
+
+/// What a picture shows at places on the ground, as laid out by the pose it was drawn with.
+struct RoadView {
+    let mask: RoadMask, projector: GroundProjector
+
+    /// How much of the ground right where something would stand is road: metres right of, ahead of and above the road under the
+    /// camera. Nil where that is out of the picture or behind a vehicle.
+    func road(at p: SIMD3<Double>, wide: Double = 1.3) -> Double? {
+        var road = 0.0, all = 0
+        let row = Double(projector.viewSize.height) / Double(RoadMask.side)
+        for k in -2...2 {
+            guard let q = projector.project(right: p.x + Double(k) * wide / 2, forward: p.y, up: p.z) else { continue }
+            for down in [0, 1.5] {
+                guard let c = mask.label(CGPoint(x: Double(q.x), y: Double(q.y) + down * row), in: projector.viewSize), !RoadMask.isVehicle(c) else { continue }
+                all += 1
+                // The stripes of a crossing are often taken for pavement.
+                road += RoadMask.isDrivable(c) ? 1 : RoadMask.isSurface(c) ? 0.35 : 0
+            }
+        }
+        return all < 4 ? nil : road / Double(all)
     }
 }
 

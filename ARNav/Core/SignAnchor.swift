@@ -5,8 +5,12 @@ import simd
 struct SignAnchor {
     /// Where they should stand, seen from the car: metres right of, ahead of and above the road under the camera, as far as
     /// is known. `face` is the way their back points, clockwise from straight ahead, `left` the metres to the junction,
-    /// `early` how far off it may be at this speed: whoever steers needs the arrows some five seconds ahead.
-    struct Wish { var place: SIMD3<Double>, face: Double, side: Int, left: Double, bent = false, early = 0.0 }
+    /// `early` how far off it may be at this speed: whoever steers needs the arrows some five seconds ahead. `far` how far
+    /// off it may be at most: from afar, a few metres or a degree off would put them on the road.
+    struct Wish { var place: SIMD3<Double>, face: Double, side: Int, left: Double, bent = false, early = 0.0, far = 62.0
+        /// How far to the side they may be put out of the way of a traffic light, the best first.
+        var sides = SignAnchor.sides }
+    static let sides = [0, -0.8, 0.8, -1.6, 1.6, -2.4, 2.4]
 
     /// The foot in the still world, and which way their right hand and their top point.
     private var foot = SIMD3<Double>.zero, across = SIMD3(1.0, 0, 0), up = SIMD3(0.0, 0, 1)
@@ -35,7 +39,7 @@ struct SignAnchor {
     /// Stands them up once the junction is near enough to know where the road is. Returns whether it did. `lamps` are lit
     /// traffic lights, metres right and up for every metre ahead.
     mutating func stand(_ wish: Wish, from camera: CameraPlace, pose: CameraPose, seeing: Bool, vehicles: [SIMD2<Double>], lamps: [SIMD2<Double>]) -> Bool {
-        guard !stands, wish.left > 10, wish.left < max(seeing ? 34 : 46, min(75, wish.early)) else { return false }
+        guard !stands, wish.left > 10, wish.left < min(wish.far, max(seeing ? 34 : 46, wish.early)) else { return false }
         let l = simd_length(SIMD2(wish.place.x, wish.place.y)), spot = camera.world(wish.place, on: pose), rise = probe.rise(over: spot, sigma: 0.1 + 0.012 * l)
         up = camera.world(SIMD3(0, 0, 1), on: pose) - camera.world(.zero, on: pose)
         across = simd_normalize(simd_cross(camera.world(SIMD3(sin(wish.face), cos(wish.face), 0), on: pose) - camera.world(.zero, on: pose), up))
@@ -44,7 +48,7 @@ struct SignAnchor {
         high = vehicles.contains { abs($0.x) < 1.6 && $0.y > 2 && $0.y < wish.place.y - 6 } ? max(2.7, min(4.2, 3.3 - wish.place.z - rise)) : 2.7
         // A little to one side, where they do not cover a traffic light, now or from closer by. The lights hang about
         // there or somewhat beyond.
-        let off = [0, -0.8, 0.8, -1.6, 1.6, -2.4, 2.4].first { off in
+        let off = wish.sides.first { off in
             let c = camera.view(foot + across * off + up * high)
             return !lamps.contains { lamp in
                 [5.0, 25].contains { beyond in
@@ -55,7 +59,8 @@ struct SignAnchor {
                 }
             }
         }
-        foot += across * (off ?? 0)
+        aside = off ?? 0
+        foot += across * aside
         side = wish.side
         bent = wish.bent
         shown = Eased(0)
@@ -66,6 +71,27 @@ struct SignAnchor {
         stands = true
         return true
     }
+
+    /// Where they stand as seen from the car now, without what they were put to the side on purpose.
+    func place(from camera: CameraPlace, pose: CameraPose) -> SIMD3<Double> { camera.road(foot - across * aside, on: pose) }
+
+    /// Brings them back to where they belong, `to`, as seen from the car now: so slowly that nobody sees it, and not for less than
+    /// what the photo may be off itself.
+    mutating func settle(to: SIMD2<Double>, off: Double, from camera: CameraPlace, pose: CameraPose, dt: Double) {
+        guard stands else { return }
+        let ground = camera.world(SIMD3(to.x, to.y, 0), on: pose), up = up
+        var d = ground + across * aside - foot
+        d -= up * simd_dot(d, up)
+        let l = simd_length(d), far = simd_length(foot - camera.at)
+        guard l > off, l < 9, far > 6 else { return }
+        // Sideways it shows most; further away or nearer, hardly at all.
+        let look = simd_normalize(foot - camera.at - up * simd_dot(foot - camera.at, up)), deep = look * simd_dot(d, look), wide = d - deep
+        func part(_ v: SIMD3<Double>, _ most: Double) -> SIMD3<Double> { let n = simd_length(v); return n > 1e-6 ? v / n * min(n * (1 - off / l), most) : .zero }
+        foot += part(wide, Self.creep * far * dt) + part(deep, Self.creep * far * far / 6 * dt)
+    }
+    /// Radians a second it may move against what stands around it, and how far to the side it was put on purpose.
+    private static let creep = 0.002
+    private var aside = 0.0
 
     /// Whether each post can be seen past the vehicles in between.
     private func open(_ camera: CameraPlace, _ vehicles: [SIMD2<Double>]) -> (left: Bool, right: Bool) {
@@ -84,7 +110,9 @@ struct SignAnchor {
         slide += ((x - place) / dt - slide) * (1 - exp(-dt / 0.12))
         place = x
         // Where they will be when they have faded. Once out on the side they do not come back for a small swerve.
-        let soon = max(abs(x), abs(x + slide * 0.3)) + Self.half / max(1, c.z), clear = wanted && c.z > 9 && soon < edge * (shown.value > 0.3 ? 1 : 0.9)
+        // To come in, or back in, they have to stay for a while: swept past while the car swings round, they would only flash by.
+        let ahead = shown.value > 0.3 ? 0.3 : 1.2
+        let soon = max(abs(x), abs(x + slide * ahead)) + Self.half / max(1, c.z), clear = wanted && c.z > 9 && soon < edge * (shown.value > 0.3 ? 1 : 0.95)
         shown.move(to: clear ? 1 : 0, time: clear ? 0.45 : 0.22, dt: dt)
         let see = open(camera, vehicles)
         posts.left.move(to: see.left ? 1 : 0, time: see.left ? 0.12 : 0.2, dt: dt)
