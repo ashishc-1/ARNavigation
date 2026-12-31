@@ -112,8 +112,12 @@ final class LaneBookTests: XCTestCase {
             for s in stride(from: 0.0, to: path.length, by: 3) {
                 XCTAssertTrue(squares.contains { let o = Geo.offset(from: $0, to: path.coordinate(at: s)); return max(abs(o.east), abs(o.north)) < 122 }, "at \(s)")
             }
-            XCTAssertLessThan(squares.count, 9)
+            XCTAssertLessThan(squares.count, 11)
         }
+        // A route that begins further up the same road asks for the same pictures.
+        let long = try XCTUnwrap(RoutePath([at(0, 0), at(0, 900)])), later = try XCTUnwrap(RoutePath([at(2, 137), at(0, 900)]))
+        func names(_ p: RoutePath) -> Set<String> { Set(JunctionData.covering(p, from: 0, to: Int(p.length)).map { "\($0.latitude) \($0.longitude)" }) }
+        XCTAssertTrue(names(later).isSubset(of: names(long)))
     }
 
     func testThePathShiftsIntoTheNextLane() throws {
@@ -124,6 +128,13 @@ final class LaneBookTests: XCTestCase {
         XCTAssertEqual(p[0].x, 0, accuracy: 0.1)
         XCTAssertEqual(p[35].x, 3.5, accuracy: 0.4)
         XCTAssertLessThan(p.map(\.x).max()!, 4.2)
+        // Half way over in the middle, though the model says to stay: a car ahead is passed beside it, not behind it.
+        plan.follow(DrivingView.times.map { SIMD2(0, 12 * $0) }, times: DrivingView.times, open: true)
+        plan.shift(to: 3.5, from: 3, until: 32)
+        let q = plan.solve()
+        XCTAssertEqual(q[18].x, 1.75, accuracy: 0.6)
+        XCTAssertEqual(q[36].x, 3.5, accuracy: 0.4)
+        XCTAssertLessThan(abs(q[2].x), 0.15)
     }
 
     /// Drives north at `speed(second)` toward a right turn after 200 metres, never turning, with one lane or none to the right of the car.
@@ -168,5 +179,36 @@ final class LaneBookTests: XCTestCase {
         XCTAssertGreaterThan(across, 160, "not before it has to be decided")
         // One who slows down may still find a gap.
         XCTAssertNil(try passes(laneToTheRight: true, speed: { max(0, 10 - max(0, $0 - 13) * 1.2) }, for: 25))
+    }
+
+    /// One look that takes the broken white line for a yellow one does not call off a lane change. A line that stays yellow does.
+    func testOneWrongLookDoesNotCallOffALaneChange() throws {
+        let route = try XCTUnwrap(ActiveRoute(steps: [([at(0, 0), at(0, 420)], "Turn left onto Main St"), ([at(0, 420), at(-200, 420)], "Arrive at the destination")], expectedTime: 60))
+        let tiles = [0.0, 200, 400].map { photo(left: -9, right: 1.9, white: [-1.8], yellow: [-5.4], north: $0) }
+        var t = GuidanceTracker(), before = 0, after = 0, end = 0
+        for i in 0...260 {
+            let now = Double(i) / 20, y = 15 * now
+            t.add(pitch: 0, roll: 0, at: now)
+            if i % 20 == 0 {
+                _ = t.add(CLLocation(coordinate: at(0, y), altitude: 0, horizontalAccuracy: 5, verticalAccuracy: 5, course: 0, speed: 15, timestamp: Date()), age: 0, at: now)
+                if i == 0 {
+                    t.begin(route, at: 0)
+                    t.book = RoadBook(parts: [try XCTUnwrap(LaneBook(route.path, from: 0, to: 400, photos: AerialPhotos(tiles: tiles), map: nil))])
+                }
+            }
+            t.advance(to: now)
+            guard i % 2 == 0 else { continue }
+            let yellow = i == 160 || i > 220
+            var r = RoadReading()
+            r.time = now
+            r.lanes = LaneLayout(lines: [.init(x: -5.4, coverage: 1, yellow: true), .init(x: -1.8, coverage: 0.4, yellow: yellow), .init(x: 1.8, coverage: 1, yellow: false)], slope: 0, center: 0, width: 3.6,
+                                 left: yellow ? 0 : 1, right: 0)
+            t.add(r)
+            let lanes = t.advice?.lanes ?? 0
+            if i == 158 { before = lanes } else if (160...200).contains(i) { after = i == 160 ? lanes : min(after, lanes) } else if i == 260 { end = lanes }
+        }
+        XCTAssertEqual(before, 1)
+        XCTAssertEqual(after, 1)
+        XCTAssertEqual(end, 0)
     }
 }

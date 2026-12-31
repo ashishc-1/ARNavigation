@@ -651,8 +651,9 @@ struct GuidanceTracker {
         // What forbids a change is remembered for a while: a solid line, yellow paint, and cars parked along the kerb.
         if let l = seen {
             readAt = time
-            if l.leftBarred || s.yellow { barredAt.left = time } else if l.left > 0 { barredAt.left = -.infinity }
-            if l.rightBarred { barredAt.right = time } else if l.right > 0 { barredAt.right = -.infinity }
+            let going = planner.advice.flatMap { $0.reason == .turn && ($0.lanes ?? 0) > 0 ? $0.side : nil }
+            Self.bar(l.leftBarred || s.yellow, open: l.left > 0, going: going == -1, since: &barredSince.left, last: &barredAt.left, at: time)
+            Self.bar(l.rightBarred, open: l.right > 0, going: going == 1, since: &barredSince.right, last: &barredAt.right, at: time)
         }
         if traffic.standing(ownSpeed: pace).contains(where: { abs($0 - own - wide) < 1.4 }) { parkedAt = time }
         var l = seen ?? LaneLayout(lines: [], slope: 0, center: own, width: wide, left: 0, right: 0)
@@ -664,8 +665,10 @@ struct GuidanceTracker {
         if !mostly(\.apart), (seen?.left ?? 0) == 0 || photo(-1) < 0.4 { onLeft = 0 }
         // One lane more than the map knows, along the kerb: more often a place to park or a bicycle lane.
         if mostly({ $0.told > 0 && $0.count > $0.told }), (seen?.right ?? 0) == 0, !s.beyondRight { onRight = onRight * 0.25 / (1 - onRight * 0.75) }
-        if time - barredAt.left < 15 { onLeft = 0; l.leftBarred = true }
-        if time - barredAt.right < 15 { onRight = 0; l.rightBarred = true }
+        l.leftBarred = time - barredAt.left < 15
+        l.rightBarred = time - barredAt.right < 15
+        if l.leftBarred { onLeft = 0 }
+        if l.rightBarred { onRight = 0 }
         if time - parkedAt < 8 { onRight = 0 }
         // Nobody is sent across a line that the camera has not seen yet: it may be a solid one.
         if time - readAt > 10 { onLeft = min(onLeft, 0.8); onRight = min(onRight, 0.8) }
@@ -683,12 +686,27 @@ struct GuidanceTracker {
         if let c = corner, !c.around, let seen {
             let left = c.angle < 0, over = left ? min(seen.left, l.left) : min(seen.right, l.right)
             if over >= max(1, exits.first { $0.corner == c }?.turning ?? 1) { laneBetween = (laneBetween?.since ?? clock, clock, sense.moved) }
-            else if left ? seen.leftKnown : seen.rightKnown { laneBetween = nil }
+            // One look without it says nothing. And up to the junction the line beside such a lane gets solid, which is no sign that it ends.
+            else if left ? seen.leftKnown && !seen.leftBarred : seen.rightKnown && !seen.rightBarred, let b = laneBetween, clock - b.last > 0.6 { laneBetween = nil }
         }
         guard l.leftKnown || l.rightKnown else { return }
         road = l
         roadSeen = clock
     }
+
+    /// Notes a line that may not be crossed. With a lane change suggested, one look at a dirty line is not enough to call it off: it
+    /// has to last for half a second.
+    private static func bar(_ now: Bool, open: Bool, going: Bool, since: inout Double?, last: inout Double, at time: Double) {
+        if now {
+            let first = since ?? time
+            since = first
+            if !going || time - first >= 0.5 { last = time }
+        } else {
+            since = nil
+            if open { last = -.infinity }
+        }
+    }
+    private var barredSince: (left: Double?, right: Double?) = (nil, nil)
 
     /// Swings the band over into the next lane when a turn needs it, as soon as that lane is free. Nobody has to begin to steer
     /// first. What drives behind the car cannot be seen, so it is up to the driver to look.
@@ -1655,9 +1673,10 @@ struct GuidanceTracker {
         } else { path.keep() }
         if let c = change, swing.value > 0.02 {
             stay = PathPlan.even(path.solve())
-            // Evenly over, in about three seconds, and there before the turn begins.
-            let begin = max(3, Int(pace * 0.35)), limit = (plain?.aside.keys.min()).map { $0 - 8 } ?? .max
-            path.shift(to: (c.to - moved) * min(1, swing.value), from: begin, until: min(limit, begin + max(13, Int(pace * 2.4))))
+            // Evenly over, in two and a half seconds or what is left of them, and there before the turn begins. So it is beside the car
+            // ahead, and to be seen, before it gets that far.
+            let begin = max(3, Int(pace * 0.2)), limit = (plain?.aside.keys.min()).map { $0 - 8 } ?? .max, left = c.to - moved
+            path.shift(to: left * min(1, swing.value), from: begin, until: min(limit, begin + max(13, Int(pace * 2.4 * max(0.55, min(1.1, (abs(left) / 3.5).squareRoot()))))))
         }
         if let a = aim(RoadLine(points: path.way, along: [])), a.share > 0.05 { path.pass(at: Int(a.at), off: a.off, spread: 0.8 / a.share.squareRoot()) }
         return (PathPlan.even(path.solve()), stay)

@@ -126,16 +126,22 @@ final class JunctionData {
 
     // MARK: What is asked for
 
-    /// Middles of squares 300 metres wide that show every metre of a stretch well away from their edges.
+    /// Middles of squares 300 metres wide that show every metre of a stretch well away from their edges. They lie on one fixed grid,
+    /// so another route over the same road, as after a missed turn, finds their pictures on the phone.
     static func covering(_ path: RoutePath, from first: Int, to last: Int) -> [CLLocationCoordinate2D] {
         var middles: [CLLocationCoordinate2D] = []
         for s in stride(from: Double(first), through: Double(last), by: 5) {
             let c = path.coordinate(at: s)
-            guard !middles.contains(where: { let o = Geo.offset(from: $0, to: c); return max(abs(o.east), abs(o.north)) < 115 }) else { continue }
-            // A little further on, so that it reaches as far as it can.
-            middles.append(path.coordinate(at: min(Double(last), s + 105)))
+            guard !middles.contains(where: { let o = Geo.offset(from: $0, to: c); return max(abs(o.east), abs(o.north)) < 118 }) else { continue }
+            middles.append(onGrid(c))
         }
         return middles
+    }
+
+    /// The nearest place on a grid of 220 metres.
+    static func onGrid(_ c: CLLocationCoordinate2D) -> CLLocationCoordinate2D {
+        let high = 220.0 / 111_195, latitude = (c.latitude / high).rounded() * high, wide = high / cos(latitude * .pi / 180)
+        return .init(latitude: latitude, longitude: (c.longitude / wide).rounded() * wide)
     }
 
     private static func asks(_ question: String) -> [URLRequest] {
