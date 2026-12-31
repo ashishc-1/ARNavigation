@@ -20,6 +20,8 @@ struct PathPlan {
     static let openAngle = 0.7
     /// Seconds and metres for which the model is always taken at its word: that far the car is all but there.
     static let certain = 1.0, atOnce = 6
+    /// How much faster the model's word loses its worth where it makes for another road than the plan.
+    static let elsewhere = 3.0
     /// Metres from the kerb people drive up to a right turn (2.1 to 3.2 on the test drives), and how much that says.
     static let berth = 2.6, kerbSays = 0.5
     /// How little the model's lane counts where there is room to move over.
@@ -99,13 +101,13 @@ struct PathPlan {
         guard q.count > 4 else { return 0 }
         var lengths = [0.0]
         for (a, b) in zip(raw, raw.dropFirst()) { lengths.append(lengths.last! + simd_length(b - a)) }
-        var spots: [(at: Double, off: Double, time: Double, angle: Double)] = [], close = 0, j = 0, m = 0
+        var spots: [(at: Double, off: Double, time: Double, angle: Double)] = [], close = 0, j = 0, m = 0, parted = false
         for i in q.indices {
             let near = (j..<min(way.count, j + 6)).min { simd_length_squared(q[i] - way[$0]) < simd_length_squared(q[i] - way[$1]) } ?? j
             j = near
             let e = q[i] - way[j], off = simd_dot(e, across(j)), d = q[min(q.count - 1, i + 1)] - q[max(0, i - 1)]
             let bent = remainder(atan2(d.x, d.y) - heading[j], 2 * .pi)
-            guard open || abs(off) < (found || abs(bent) > 0.5 ? Self.gap : Self.gapBeside), abs(bent) < most || i < Self.atOnce, j <= limit else { break }
+            guard open || abs(off) < (found || abs(bent) > 0.5 ? Self.gap : Self.gapBeside), abs(bent) < most || i < Self.atOnce, j <= limit else { parted = !open && j <= limit; break }
             while m < lengths.count - 2, lengths[m + 1] < Double(i) { m += 1 }
             let t = when[m] + (when[m + 1] - when[m]) * max(0, min(1, (Double(i) - lengths[m]) / max(1e-6, lengths[m + 1] - lengths[m]))) - when[0]
             spots.append((Double(j) + simd_dot(e, along[j]), off, t, bent))
@@ -113,6 +115,9 @@ struct PathPlan {
             if open || abs(bent) < 0.35 || t < Self.certain || i < Self.atOnce || i == q.count - 1 { close = spots.count }
         }
         guard close > 3 else { return 0 }
+        // It makes for another road than the one found on the photo: then even its first metres lead there, and only what is all but
+        // driven already still counts in full. With the place not found, it may be the plan that is off, or the model steers round something.
+        let growth = Self.growth * (found && (parted || close < spots.count) ? Self.elsewhere : 1)
         spots.removeLast(spots.count - close)
         var n = 0
         for i in 0...min(way.count - 1, max(0, Int(spots.map(\.at).max()!))) {
@@ -120,7 +125,7 @@ struct PathPlan {
             while n < spots.count - 2, spots[n + 1].at < d { n += 1 }
             let a = spots[n], b = spots[n + 1], u = max(0, min(1, (d - a.at) / max(1e-6, b.at - a.at)))
             let off = a.off + (b.off - a.off) * u, t = a.time + (b.time - a.time) * u, bent = cos(min(1.4, abs(a.angle + (b.angle - a.angle) * u)))
-            let w = bent * bent / (Self.start * Self.start + pow(Self.growth * t * t, 2)) / Self.repeated
+            let w = bent * bent / (Self.start * Self.start + pow(growth * t * t, 2)) / Self.repeated
             weight[i] += w
             pull[i] += w * off
         }

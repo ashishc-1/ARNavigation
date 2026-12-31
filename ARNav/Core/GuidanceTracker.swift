@@ -109,6 +109,15 @@ struct GuidanceTracker {
     /// The hardest anyone brakes for a turn they mean to take, and pulls to the side in it, m/s². In 19 real turns nobody
     /// ever needed more than half of it.
     private static let brake = 4.5, grip = 4.5
+    /// With another lane between the car and the turn, whoever would have to brake harder than any of them by now is driving on.
+    private static let easy = 2.3
+    /// Since when, and when last, camera and photo both had such a lane there, and how far right the car was then.
+    private var laneBetween: (since: Double, last: Double, moved: Double)?
+    /// The car is not in a lane that takes the coming turn, and has not moved over since that was seen.
+    private func isInWrongLane(for c: RouteCorner) -> Bool {
+        guard let l = laneBetween, l.last - l.since > 0.8, clock - l.last < 3 else { return false }
+        return (sense.moved - l.moved) * (c.angle < 0 ? -1 : 1) < 1.2
+    }
     private(set) var heading = HeadingFilter()
     private var fixAlong = 0.0
     private var fixTime = 0.0
@@ -670,6 +679,12 @@ struct GuidanceTracker {
         likely = (onLeft, onRight)
         l.leftKnown = onLeft > 0.85 || onLeft < 0.15 || seen?.leftKnown ?? false
         l.rightKnown = onRight > 0.85 || onRight < 0.15 || seen?.rightKnown ?? false
+        // Lanes that would have to be crossed for the coming turn, beyond those that may turn from further in.
+        if let c = corner, !c.around, let seen {
+            let left = c.angle < 0, over = left ? min(seen.left, l.left) : min(seen.right, l.right)
+            if over >= max(1, exits.first { $0.corner == c }?.turning ?? 1) { laneBetween = (laneBetween?.since ?? clock, clock, sense.moved) }
+            else if left ? seen.leftKnown : seen.rightKnown { laneBetween = nil }
+        }
         guard l.leftKnown || l.rightKnown else { return }
         road = l
         roadSeen = clock
@@ -1261,6 +1276,7 @@ struct GuidanceTracker {
         if corner == nil, let next = corners.first(where: { $0.at > along - 4 && $0.start - along < 75 }) {
             corner = next
             newRoad = nil
+            laneBetween = nil
         }
         guard let c = corner, let h = direction else { return }
         let side = c.angle > 0 ? 1.0 : -1.0, done = c.around ? 1 - c.left(from: h) * side / abs(c.angle) : Geo.wrap180(h - c.entry) * side / abs(c.angle)
@@ -1310,10 +1326,10 @@ struct GuidanceTracker {
         let unsure = laneIsKnown(c) ? 2 * (onPicture?.spread ?? 1) : 2
         if ahead < -3 - unsure { return true }
         // Braking evenly up to the bend, and through it at the speed the tyres are good for.
-        let half = tan(min(abs(c.left(from: h)), 130) * .pi / 360)
+        let half = tan(min(abs(c.left(from: h)), 130) * .pi / 360), brake = isInWrongLane(for: c) ? Self.easy : Self.brake
         return !stride(from: min(2, pace), through: pace, by: 0.5).contains { v in
             let room = ahead + 1 + unsure - v * v / Self.grip * half
-            return room > 0.5 && (pace * pace - v * v) / (2 * room) < Self.brake
+            return room > 0.5 && (pace * pace - v * v) / (2 * room) < brake
         }
     }
 
@@ -1321,6 +1337,7 @@ struct GuidanceTracker {
         isLost = true
         onRoute = false
         hopelessSince = nil
+        laneBetween = nil
         corner = nil
         behind = nil
         corners = []
@@ -1713,6 +1730,16 @@ struct GuidanceTracker {
         func way(_ i: Int) -> SIMD2<Double> { simd_normalize(q[min(q.count - 1, i + 2)] - q[max(0, min(q.count - 3, i - 2))]) }
         let near = q.indices.min { simd_length_squared(q[$0]) < simd_length_squared(q[$1]) }!, go = SIMD2(sin(first), cos(first))
         var points = [SIMD2<Double>.zero], from = 0
+        // Left across a junction the map's line is only a sketch up to where the ramp has its own pavement. That stretch is driven
+        // as one even bend, as long before the meeting point of the two ways as after it.
+        let own = bend.indices.min { simd_length_squared(bend[$0]) < simd_length_squared(bend[$1]) }!
+        if c.angle < 0, own > near + 5, own < q.count - 14, case let e = q[own], case let w = way(own), abs(remainder(atan2(w.x, w.y) - first, 2 * .pi)) > 0.35, case let cross = go.x * w.y - go.y * w.x, abs(cross) > 0.12,
+           case let out = simd_length(e - go * ((e.x * w.y - e.y * w.x) / cross)), let curve = TurnCurve(exit: e, way: w, ray: go, sweep: out), curve.ahead > 5, simd_dot(e - curve.landing, w) > -3 {
+            points += curve.points(step: RoadLine.step).dropFirst()
+            if simd_dot(e - points[points.count - 1], w) > 1 { points.append(e) }
+            let on = Int(curve.joins)
+            return rampOn(c, path, points + q[(own + 1)...].drop { simd_dot($0 - points[points.count - 1], w) <= 0 }, from: on, last: way(q.count - 3))
+        }
         if near == 0, simd_dot(q[0], go) > 0 {
             // Still before it. The wheel is turned a little ahead, more so the more it bends away.
             let turn = abs(remainder(atan2(way(3).x, way(3).y) - first, 2 * .pi)), early = max(6, RouteCorner.tangent(for: turn * 180 / .pi)), far = simd_dot(q[0], go)
@@ -1733,13 +1760,17 @@ struct GuidanceTracker {
             points.append(p * (2 * t3 - 3 * t2 + 1) + go * (l * (t3 - 2 * t2 + t)) + e * (3 * t2 - 2 * t3) + d * (l * (t3 - t2)))
         }
         let on = points.count
-        points += q[(from + 1)...]
-        points = PathPlan.even(points)
+        return rampOn(c, path, points + q[(from + 1)...], from: on, last: way(q.count - 3))
+    }
+
+    /// The way along a ramp carried on down the road it leads to. `from` is where it reaches the ramp's own pavement, `last` how the ramp ends.
+    private func rampOn(_ c: RouteCorner, _ path: RoutePath, _ way: [SIMD2<Double>], from on: Int, last: SIMD2<Double>) -> (points: [SIMD2<Double>], aside: [Int: Double], to: Double?)? {
+        var points = PathPlan.even(way)
+        guard points.count > 8 else { return nil }
         while points.count < RoadLine.count {
             let b = points[points.count - 1] - points[points.count - 4], s = Double(points.count - on), w = atan2(b.x, b.y) + Geo.wrap180(path.bearing(at: min(path.length - 1, c.end + s + 1), span: 10) - path.bearing(at: min(path.length - 1, c.end + s), span: 10)) * .pi / 180
             points.append(points[points.count - 1] + SIMD2(sin(w), cos(w)))
         }
-        let last = way(q.count - 3)
         return (points, Dictionary(uniqueKeysWithValues: (min(on, points.count - 1)..<min(points.count, on + 36)).map { ($0, 0.0) }), atan2(last.x, last.y))
     }
 

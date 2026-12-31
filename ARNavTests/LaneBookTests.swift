@@ -125,4 +125,48 @@ final class LaneBookTests: XCTestCase {
         XCTAssertEqual(p[35].x, 3.5, accuracy: 0.4)
         XCTAssertLessThan(p.map(\.x).max()!, 4.2)
     }
+
+    /// Drives north at `speed(second)` toward a right turn after 200 metres, never turning, with one lane or none to the right of the car.
+    /// Returns how far it had come when the turn was given up.
+    private func passes(laneToTheRight: Bool, speed: (Double) -> Double, for seconds: Double) throws -> Double? {
+        let route = try XCTUnwrap(ActiveRoute(steps: [([at(0, 0), at(0, 200)], "Turn right onto Main St"), ([at(0, 200), at(200, 200)], "Arrive at the destination")], expectedTime: 60))
+        let edge = laneToTheRight ? 5.4 : 1.9, tiles = [0.0, 200].map { photo(left: -5.4, right: edge, white: laneToTheRight ? [1.8] : [], yellow: [-1.8], north: $0) }
+        var t = GuidanceTracker(), y = 0.0
+        for i in 0...Int(seconds * 20) {
+            let now = Double(i) / 20
+            y += speed(now) / 20
+            t.add(pitch: 0, roll: 0, at: now)
+            if i % 20 == 0 {
+                _ = t.add(CLLocation(coordinate: at(0, y), altitude: 0, horizontalAccuracy: 5, verticalAccuracy: 5, course: 0, speed: speed(now), timestamp: Date()), age: 0, at: now)
+                if i == 0 {
+                    t.begin(route, at: 0)
+                    t.book = RoadBook(parts: [try XCTUnwrap(LaneBook(route.path, from: 0, to: 190, photos: AerialPhotos(tiles: tiles), map: nil))])
+                }
+            }
+            t.advance(to: now)
+            var o = [Float](repeating: 0, count: 6504)
+            o[990] = 5; o[5948] = Float(speed(now)); o[5483 + 3] = 4; o[5483 + 5] = 4
+            for (k, s) in DrivingView.times.enumerated() { o[k * 15] = Float(speed(now) * s); o[495 + k * 15 + 1] = -3 }
+            for line in 0..<4 { for k in 0..<33 { o[4955 + line * 66 + k * 2] = Float(line) * 3.6 - 5.4; o[4955 + line * 66 + k * 2 + 1] = 1.22 } }
+            t.add(try XCTUnwrap(o.withUnsafeBufferPointer { DrivingView($0, time: now) }), mounting: t.mounting)
+            if i % 2 == 0, y < 180 {
+                var r = RoadReading()
+                r.time = now
+                r.lanes = LaneLayout(lines: [.init(x: -1.8, coverage: 1, yellow: true), .init(x: 1.8, coverage: laneToTheRight ? 0.4 : 1, yellow: false)], slope: 0, center: 0, width: 3.6,
+                                     left: 0, right: laneToTheRight ? 1 : 0)
+                t.add(r)
+            }
+            if t.isLost { return y }
+        }
+        return nil
+    }
+
+    /// With another lane between the car and the turn, a driver who does not slow down is going straight on, and so is the line.
+    func testNobodyIsTurnedAcrossAnotherLane() throws {
+        let across = try XCTUnwrap(passes(laneToTheRight: true, speed: { _ in 10 }, for: 25)), beside = try XCTUnwrap(passes(laneToTheRight: false, speed: { _ in 10 }, for: 25))
+        XCTAssertLessThan(across, beside - 4)
+        XCTAssertGreaterThan(across, 160, "not before it has to be decided")
+        // One who slows down may still find a gap.
+        XCTAssertNil(try passes(laneToTheRight: true, speed: { max(0, 10 - max(0, $0 - 13) * 1.2) }, for: 25))
+    }
 }

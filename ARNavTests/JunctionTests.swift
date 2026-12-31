@@ -305,6 +305,58 @@ final class JunctionTests: XCTestCase {
         XCTAssertEqual(end.y, 25, accuracy: 1)
     }
 
+    /// Where the model makes for the road beside the one that is wanted, that must not swing the far end out to the other side.
+    func testModelMakingForAnotherRoadDoesNotSwingTheFarEnd() throws {
+        func bend(_ radius: Double, _ n: Int) -> [SIMD2<Double>] {
+            var p = [SIMD2<Double>.zero], a = 0.0
+            for i in 1..<n { if i > 12, a > -1.3 { a -= 1 / radius }; p.append(p[i - 1] + SIMD2(sin(a), cos(a))) }
+            return p
+        }
+        let way = bend(28, 90), tight = bend(13, 60)
+        var path = try XCTUnwrap(PathPlan(way: way))
+        path.follow(DrivingView.times.map { tight[min(59, Int(8 * $0))] }, times: DrivingView.times, found: true)
+        path.end(in: .found(spread: 1), aside: Dictionary(uniqueKeysWithValues: (48..<84).map { ($0, 0.0) }))
+        let p = path.solve()
+        for i in 50..<80 { XCTAssertLessThan(simd_length(p[i] - way[i]), 0.8, "at \(i)") }
+        // Yet right ahead of the car the model still says where the line runs.
+        XCTAssertLessThan(simd_length(p[6] - way[6]), 0.1)
+    }
+
+    /// Left across a junction the map's line for a ramp is only a sketch. It is driven as one bend that never turns back.
+    func testLeftOntoARampIsOneEvenBend() throws {
+        // North, a crooked line over the junction from 50 on, then the ramp's own pavement to the west.
+        let ramp = [(0.0, 50.0), (-1, 60), (-12, 74), (-30, 83), (-55, 88), (-90, 91), (-190, 95)]
+        let route = try XCTUnwrap(ActiveRoute(steps: [([at(0, 0), at(0, 50)], "Turn left onto the ramp"), (ramp.map { at($0.0, $0.1) }, "Arrive at the destination")], expectedTime: 60))
+        let m = try map([(["highway": "secondary", "lanes": "2"], [(0, 0), (0, 200)]), (["highway": "motorway_link", "oneway": "yes", "lanes": "1"], ramp)])
+        var t = GuidanceTracker()
+        for i in 0...60 {
+            let now = Double(i) / 20
+            t.add(pitch: 0, roll: 0, at: now)
+            if i % 20 == 0 {
+                _ = t.add(CLLocation(coordinate: at(0, 10 * now), altitude: 0, horizontalAccuracy: 5, verticalAccuracy: 5, course: 0, speed: 10, timestamp: Date()), age: 0, at: now)
+                if i == 0 {
+                    t.begin(route, at: 0)
+                    t.plan(with: m)
+                    let c = try XCTUnwrap(t.turns.first)
+                    XCTAssertNotNil(m.bend(of: c))
+                    t.pictures.append(RoadPicture(corner: c, half: 90) { _, _ in [90, 90, 90] })
+                }
+            }
+            t.advance(to: now)
+            t.add(try straight(now), mounting: t.mounting)
+        }
+        let p = try XCTUnwrap(t.state(pose: CameraPose(height: 1.22))?.line).points
+        let ways = stride(from: 0, to: 85, by: 5).map { i -> Double in let d = p[i + 5] - p[i]; return atan2(d.x, d.y) }
+        for (a, b) in zip(ways, ways.dropFirst()) {
+            XCTAssertLessThan(b - a, 0.04, "it turns back")
+            XCTAssertGreaterThan(b - a, -0.42, "it is a kink")
+        }
+        XCTAssertLessThan(ways.last!, -1.3)
+        // On the ramp's own pavement it lies where the ramp is.
+        let far = try XCTUnwrap(p.first { $0.x < -60 })
+        XCTAssertEqual(far.y + 30, 88.4, accuracy: 1.5)
+    }
+
     /// A ramp is a road of its own and bends the way it is drawn. An ordinary corner has no such way.
     func testRampIsFollowedAsItIsDrawn() throws {
         // North, then round to the east on a ramp with a radius of 40 metres that leaves the road at 50.
